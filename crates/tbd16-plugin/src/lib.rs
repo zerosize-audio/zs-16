@@ -445,7 +445,13 @@ impl Vst3Plugin for Tbd16Plugin {
 }
 
 nih_export_clap!(Tbd16Plugin);
-nih_export_vst3!(Tbd16Plugin);
+// The trailing semicolon comes from `vst3_com::vtable` inside nih-plug's macro, not from this crate.
+#[allow(semicolon_in_expressions_from_non_local_macros)]
+mod vst3_export {
+    use super::Tbd16Plugin;
+    use nih_plug::prelude::*;
+    nih_export_vst3!(Tbd16Plugin);
+}
 
 #[cfg(target_os = "macos")]
 clap_wrapper::export_auv2!();

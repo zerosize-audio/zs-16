@@ -38,6 +38,13 @@ else()
     endif()
 endif()
 
+# On Windows, cpp/win goes ahead of fake-idf on the include path (see cpp/win/malloc.h).
+if(WIN32)
+    set(WIN_SHIM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/win")
+else()
+    set(WIN_SHIM_DIR "")
+endif()
+
 # ---- esp-dsp ----
 set(ESP_DSP_DIR "${SIM_DIR}/esp-dsp")
 set(ESP_DSP_SRC_FILES
@@ -97,7 +104,7 @@ set(ESP_DSP_INC_DIRS
 )
 
 add_library(esp_dsp STATIC ${ESP_DSP_SRC_FILES})
-target_include_directories(esp_dsp PRIVATE ${ESP_DSP_INC_DIRS} "${SIM_DIR}/fake-idf")
+target_include_directories(esp_dsp PRIVATE ${WIN_SHIM_DIR} ${ESP_DSP_INC_DIRS} "${SIM_DIR}/fake-idf")
 
 # ---- mutable (Plaits, Braids, Rings, Clouds, Tides2) ----
 set(MUT_DIR "${COMP_DIR}/mutable/eurorack")
@@ -195,6 +202,10 @@ set(FAKE_IDF_SRCS
     "${SIM_DIR}/fake-idf/esp_flash.c"
     "${SIM_DIR}/fake-idf/malloc.c"
 )
+if(WIN32)
+    # Uses posix_memalign, and nothing built here calls memalign or mallinfo.
+    list(REMOVE_ITEM FAKE_IDF_SRCS "${SIM_DIR}/fake-idf/malloc.c")
+endif()
 
 add_library(ctag_ffi STATIC
     ${CTAG_SP_SRCS}
@@ -205,6 +216,7 @@ add_library(ctag_ffi STATIC
 )
 
 target_include_directories(ctag_ffi PRIVATE
+    ${WIN_SHIM_DIR}
     "${SP_DIR}"
     "${CMAKE_BINARY_DIR}/gen_include"
     "${COMP_DIR}/rapidjson"

@@ -881,9 +881,9 @@ mod tests {
             octaves: 1,
             gate_pct: 70,
         };
-        for s in 0..4 {
-            rt.sequencer.tracks[8].patterns[0].steps[s].active = true;
-            rt.sequencer.tracks[8].patterns[0].steps[s].note = 48;
+        for step in rt.sequencer.tracks[8].patterns[0].steps.iter_mut().take(4) {
+            step.active = true;
+            step.note = 48;
         }
         rt.sequencer.playing = true;
         rt.sequencer.reset_playhead();

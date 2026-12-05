@@ -60,6 +60,7 @@ fn main() {
         "ctag_vst_internal.h",
         "ctag_allocator_vst.cpp",
         "ctag_sample_rom_model_vst.cpp",
+        "win/malloc.h",
     ] {
         println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
     }

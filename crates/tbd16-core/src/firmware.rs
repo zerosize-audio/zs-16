@@ -272,7 +272,7 @@ fn parse_uf2(path: &Path) -> Result<LoadedArtifact, String> {
 
     let mut payload_bytes = 0usize;
     let mut payload_all = Vec::new();
-    for chunk in data.chunks_exact(512) {
+    for chunk in data.as_chunks::<512>().0 {
         let p_sz = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]) as usize;
         let clamped = p_sz.min(476);
         payload_bytes += clamped;

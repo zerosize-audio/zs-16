@@ -476,9 +476,9 @@ impl TrackState {
             return;
         }
         pat.length = n;
-        for i in 0..n {
+        for (i, step) in pat.steps.iter_mut().enumerate().take(n) {
             let src = (i + n - rot % n) % n;
-            pat.steps[i].active = k != 0 && ((src * k) % n) < k;
+            step.active = k != 0 && ((src * k) % n) < k;
         }
     }
 
@@ -851,10 +851,15 @@ impl Sequencer {
             self.tracks[2].patterns[0].steps[s].active = true;
             self.tracks[2].patterns[0].steps[s].velocity = 115;
         }
-        for s in 0..16 {
+        for (s, step) in self.tracks[3].patterns[0]
+            .steps
+            .iter_mut()
+            .enumerate()
+            .take(16)
+        {
             if s % 2 == 0 || s == 15 {
-                self.tracks[3].patterns[0].steps[s].active = true;
-                self.tracks[3].patterns[0].steps[s].velocity = if s % 4 == 2 { 112 } else { 78 };
+                step.active = true;
+                step.velocity = if s % 4 == 2 { 112 } else { 78 };
             }
         }
         self.tracks[5].patterns[0].steps[12].active = true;
@@ -927,9 +932,14 @@ impl Sequencer {
             self.tracks[5].patterns[2].steps[s].active = true;
             self.tracks[5].patterns[2].steps[s].velocity = 118;
         }
-        for s in 0..16 {
-            self.tracks[3].patterns[2].steps[s].active = true;
-            self.tracks[3].patterns[2].steps[s].velocity = if s % 4 == 2 { 118 } else { 70 };
+        for (s, step) in self.tracks[3].patterns[2]
+            .steps
+            .iter_mut()
+            .enumerate()
+            .take(16)
+        {
+            step.active = true;
+            step.velocity = if s % 4 == 2 { 118 } else { 70 };
         }
         for &(s, note) in &[
             (1usize, 36u8),
