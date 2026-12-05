@@ -5,7 +5,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(CTAG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../vendor/ctag-tbd")
+# build.rs passes CTAG_ROOT explicitly (after checking the submodules are present).
+if(NOT DEFINED CTAG_ROOT)
+    set(CTAG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../vendor/ctag-tbd")
+endif()
 set(SIM_DIR "${CTAG_ROOT}/simulator")
 set(COMP_DIR "${CTAG_ROOT}/components")
 set(SP_DIR "${COMP_DIR}/ctagSoundProcessor")
@@ -23,7 +26,16 @@ add_definitions(
     -DCONFIG_MAX_SAMPLES_IN_SAMPLE_ROM=1024
 )
 
-add_compile_options(-O3 -Wno-unused-local-typedefs -Wno-unused-variable -Wno-shift-negative-value -Wno-deprecated-declarations)
+if(MSVC)
+    # MSVC / clang-cl. Untested: upstream sources may still need fixes (VLAs, unistd.h, fcntl.h).
+    add_compile_options(/O2 /EHsc /bigobj /utf-8 /wd4244 /wd4267 /wd4305 /wd4996 /wd4018 /wd4146 /wd4838)
+    add_compile_definitions(_USE_MATH_DEFINES NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+else()
+    add_compile_options(-O3 -Wno-unused-local-typedefs -Wno-unused-variable -Wno-shift-negative-value -Wno-deprecated-declarations)
+    if(WIN32)
+        add_compile_definitions(_USE_MATH_DEFINES NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+endif()
 
 # ---- esp-dsp ----
 set(ESP_DSP_DIR "${SIM_DIR}/esp-dsp")
@@ -126,7 +138,11 @@ file(GLOB MUTABLE_SRCS
 )
 add_library(mutable STATIC ${MUTABLE_SRCS})
 target_include_directories(mutable PRIVATE "${MUT_DIR}" "${SP_DIR}")
-target_compile_options(mutable PRIVATE -ffast-math)
+if(MSVC)
+    target_compile_options(mutable PRIVATE /fp:fast)
+else()
+    target_compile_options(mutable PRIVATE -ffast-math)
+endif()
 
 # ---- Generate ctagSoundProcessorFactory.hpp + plugin ID list ----
 file(GLOB SOUND_PROCESSORS "${SP_DIR}/ctagSoundProcessor*.cpp")
@@ -167,13 +183,14 @@ file(GLOB CTAG_SP_SRCS
     "${SP_DIR}/SimpleComp/*.cpp"
     "${SP_DIR}/rack/*.cpp"
 )
-# Replace single-instance static pool allocator & hardcoded-path sample ROM model with VST-safe versions
+# Replace single-instance static pool allocator & hardcoded-path sample ROM model with plugin-safe versions
 list(FILTER CTAG_SP_SRCS EXCLUDE REGEX "ctagSPAllocator\\.cpp$")
 list(FILTER CTAG_SP_SRCS EXCLUDE REGEX "ctagSampleRomModel\\.cpp$")
 
 set(FAKE_IDF_SRCS
     "${SIM_DIR}/fake-idf/esp_heap_caps.c"
-    "${SIM_DIR}/fake-idf/esp_spi_flash.c"
+    # esp_spi_flash.c is replaced by the SPI-flash emulation in ctag_ffi.cpp (lock-aware, reads the
+    # sample-rom file outside the global lock).
     "${SIM_DIR}/fake-idf/esp_flash.c"
     "${SIM_DIR}/fake-idf/malloc.c"
 )

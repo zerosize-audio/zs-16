@@ -56,9 +56,12 @@ impl SynthDefinitions {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read synthdefinitions.json: {e}"))?;
-        serde_json::from_str(&content)
+        let bytes = crate::firmware::read_capped(
+            path,
+            crate::firmware::MAX_JSON_BYTES,
+            "synthdefinitions.json",
+        )?;
+        serde_json::from_slice(&bytes)
             .map_err(|e| format!("Failed to parse synthdefinitions.json: {e}"))
     }
 
@@ -110,14 +113,22 @@ impl MachineParamDef {
         let id_low = self.id.to_lowercase();
         let name_low = self.name.to_lowercase();
 
-        if id_low.contains("freq") || id_low.contains("cutoff") || name_low.contains("freq") || name_low.contains("cutoff") {
+        if id_low.contains("freq")
+            || id_low.contains("cutoff")
+            || name_low.contains("freq")
+            || name_low.contains("cutoff")
+        {
             let hz = 20.0 * (1000.0f32).powf(norm);
             if hz >= 1000.0 {
                 format!("{:.1}k", hz / 1000.0)
             } else {
                 format!("{}Hz", hz.round() as i32)
             }
-        } else if id_low.contains("decay") || id_low.contains("release") || id_low.contains("time") || id_low.contains("atk") {
+        } else if id_low.contains("decay")
+            || id_low.contains("release")
+            || id_low.contains("time")
+            || id_low.contains("atk")
+        {
             let ms = 5.0 * (400.0f32).powf(norm);
             if ms >= 1000.0 {
                 format!("{:.1}s", ms / 1000.0)
@@ -161,17 +172,46 @@ pub enum ParamGraphic {
 impl MachineParamDef {
     pub fn graphic_kind(&self) -> ParamGraphic {
         let k = format!("{} {}", self.id, self.name).to_lowercase();
-        if k.contains("freq") || k.contains("pitch") || k.contains("tune") || k.contains("osc") || k.contains("fm") {
+        if k.contains("freq")
+            || k.contains("pitch")
+            || k.contains("tune")
+            || k.contains("osc")
+            || k.contains("fm")
+        {
             ParamGraphic::SineWave
-        } else if k.contains("tone") || k.contains("cut") || k.contains("filt") || k.contains("res") || k.contains("timbre") {
+        } else if k.contains("tone")
+            || k.contains("cut")
+            || k.contains("filt")
+            || k.contains("res")
+            || k.contains("timbre")
+        {
             ParamGraphic::TriangleFilter
-        } else if k.contains("decay") || k.contains("env") || k.contains("rel") || k.contains("atk") || k.contains("time") || k.contains("len") {
+        } else if k.contains("decay")
+            || k.contains("env")
+            || k.contains("rel")
+            || k.contains("atk")
+            || k.contains("time")
+            || k.contains("len")
+        {
             ParamGraphic::DecayCurve
-        } else if k.contains("dirt") || k.contains("drive") || k.contains("dist") || k.contains("grit") || k.contains("crush") || k.contains("fold") || k.contains("morph") {
+        } else if k.contains("dirt")
+            || k.contains("drive")
+            || k.contains("dist")
+            || k.contains("grit")
+            || k.contains("crush")
+            || k.contains("fold")
+            || k.contains("morph")
+        {
             ParamGraphic::DirtWave
         } else if k.contains("pan") {
             ParamGraphic::PanDial
-        } else if k.contains("lev") || k.contains("vol") || k.contains("gain") || k.contains("mix") || k.contains("send") || k.contains("amt") {
+        } else if k.contains("lev")
+            || k.contains("vol")
+            || k.contains("gain")
+            || k.contains("mix")
+            || k.contains("send")
+            || k.contains("amt")
+        {
             ParamGraphic::LevelBar
         } else {
             ParamGraphic::RingDial

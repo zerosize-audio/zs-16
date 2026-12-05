@@ -1,5 +1,5 @@
-//! Exact 110 x 110 mm physical panel coordinates from dadamachines TBD-16 hardware source
-//! (matching docs.dadamachines.com/assets/js/tbd16-panel.js & dadamachines-tbd16-mockup.png).
+//! Panel coordinates in millimetres for the 110 x 110 mm TBD-16-compatible front panel,
+//! measured from the published hardware panel layout.
 
 use tbd16_core::{ButtonId, EncoderId};
 
@@ -15,12 +15,7 @@ pub const OLED_BODY_H_MM: f32 = 30.9;
 pub const OLED_VIEW_W_MM: f32 = 52.0;
 pub const OLED_VIEW_H_MM: f32 = 26.0;
 
-pub const SCREWS_MM: [(f32, f32); 4] = [
-    (8.9, 8.9),
-    (101.1, 8.9),
-    (8.9, 101.1),
-    (101.1, 101.1),
-];
+pub const SCREWS_MM: [(f32, f32); 4] = [(8.9, 8.9), (101.1, 8.9), (8.9, 101.1), (101.1, 101.1)];
 
 #[derive(Debug, Clone, Copy)]
 pub struct EncoderGeom {
@@ -32,10 +27,34 @@ pub struct EncoderGeom {
 }
 
 pub const ENCODERS_MM: [EncoderGeom; 4] = [
-    EncoderGeom { id: EncoderId::Knob1, x: 13.50, y: 45.0, diameter: 13.4, tooltip: "Knob 1 (Drag / Scroll to turn, Double-click to push)" },
-    EncoderGeom { id: EncoderId::Knob2, x: 41.17, y: 45.0, diameter: 13.4, tooltip: "Knob 2 (Drag / Scroll to turn, Double-click to push)" },
-    EncoderGeom { id: EncoderId::Knob3, x: 68.84, y: 45.0, diameter: 13.4, tooltip: "Knob 3 (Drag / Scroll to turn, Double-click to push)" },
-    EncoderGeom { id: EncoderId::Knob4, x: 96.51, y: 45.0, diameter: 13.4, tooltip: "Knob 4 (Drag / Scroll to turn, Double-click to push)" },
+    EncoderGeom {
+        id: EncoderId::Knob1,
+        x: 13.50,
+        y: 45.0,
+        diameter: 13.4,
+        tooltip: "Knob 1 (Drag / Scroll to turn, Double-click to push)",
+    },
+    EncoderGeom {
+        id: EncoderId::Knob2,
+        x: 41.17,
+        y: 45.0,
+        diameter: 13.4,
+        tooltip: "Knob 2 (Drag / Scroll to turn, Double-click to push)",
+    },
+    EncoderGeom {
+        id: EncoderId::Knob3,
+        x: 68.84,
+        y: 45.0,
+        diameter: 13.4,
+        tooltip: "Knob 3 (Drag / Scroll to turn, Double-click to push)",
+    },
+    EncoderGeom {
+        id: EncoderId::Knob4,
+        x: 96.51,
+        y: 45.0,
+        diameter: 13.4,
+        tooltip: "Knob 4 (Drag / Scroll to turn, Double-click to push)",
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,22 +85,122 @@ pub struct ButtonGeom {
 
 pub const AUX_BUTTONS_MM: [ButtonGeom; 14] = [
     // Flanking OLED
-    ButtonGeom { id: ButtonId::Func1, x: 13.50, y: 19.50, diameter: 7.8, style: ButtonStyle::DarkBlank, tooltip: "FUNC 1 — Project & Firmware Loader Menu" },
-    ButtonGeom { id: ButtonId::Func2, x: 96.50, y: 19.50, diameter: 7.8, style: ButtonStyle::DarkBlank, tooltip: "FUNC 2 — Toggle Global Sound / Sound" },
+    ButtonGeom {
+        id: ButtonId::Func1,
+        x: 13.50,
+        y: 19.50,
+        diameter: 7.8,
+        style: ButtonStyle::DarkBlank,
+        tooltip: "FUNC 1 — Project & Firmware Loader Menu",
+    },
+    ButtonGeom {
+        id: ButtonId::Func2,
+        x: 96.50,
+        y: 19.50,
+        diameter: 7.8,
+        style: ButtonStyle::DarkBlank,
+        tooltip: "FUNC 2 — Toggle Global Sound / Sound",
+    },
     // Upper middle row (y = 58.65)
-    ButtonGeom { id: ButtonId::Up,    x: 27.50, y: 58.65, diameter: 7.8, style: ButtonStyle::DarkArrowUp, tooltip: "Up — Prev Page / Menu Up" },
-    ButtonGeom { id: ButtonId::Rec,   x: 49.50, y: 58.65, diameter: 7.8, style: ButtonStyle::DarkRecDot, tooltip: "REC — Cycle Record Mode (OFF / LIVE / STEP)" },
-    ButtonGeom { id: ButtonId::Play,  x: 60.50, y: 58.65, diameter: 7.8, style: ButtonStyle::DarkPlayTri, tooltip: "PLAY — Start / Stop Sequencer (Space)" },
-    ButtonGeom { id: ButtonId::Func4, x: 82.50, y: 58.65, diameter: 7.8, style: ButtonStyle::DarkLetter('x'), tooltip: "FUNC 4 (x) — Pattern Select / Shift: Quick Jump" },
-    ButtonGeom { id: ButtonId::Func3, x: 93.50, y: 58.65, diameter: 7.8, style: ButtonStyle::DarkLetter('y'), tooltip: "FUNC 3 (y) — Cycle Sound / Track Mix / Track (Shift: Next Machine)" },
+    ButtonGeom {
+        id: ButtonId::Up,
+        x: 27.50,
+        y: 58.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkArrowUp,
+        tooltip: "Up — Prev Page / Menu Up",
+    },
+    ButtonGeom {
+        id: ButtonId::Rec,
+        x: 49.50,
+        y: 58.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkRecDot,
+        tooltip: "REC — Cycle Record Mode (OFF / LIVE / STEP)",
+    },
+    ButtonGeom {
+        id: ButtonId::Play,
+        x: 60.50,
+        y: 58.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkPlayTri,
+        tooltip: "PLAY — Start / Stop Sequencer (Space)",
+    },
+    // `x` is FUNC 3 and `y` is FUNC 4, matching the OLED menu ("SHF+X" sound presets,
+    // "SHF+Y" kits) and the keyboard map.
+    ButtonGeom {
+        id: ButtonId::Func3,
+        x: 82.50,
+        y: 58.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkLetter('x'),
+        tooltip: "FUNC 3 (x) — Cycle Sound / Track Mix / Track Params (Shift: Sound Presets)",
+    },
+    ButtonGeom {
+        id: ButtonId::Func4,
+        x: 93.50,
+        y: 58.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkLetter('y'),
+        tooltip: "FUNC 4 (y) — Pattern Select (Shift: Track Kits)",
+    },
     // Lower middle row (y = 69.65)
-    ButtonGeom { id: ButtonId::Left,  x: 16.50, y: 69.65, diameter: 7.8, style: ButtonStyle::DarkArrowLeft, tooltip: "Left — Prev Track / Prev Screen" },
-    ButtonGeom { id: ButtonId::Down,  x: 27.50, y: 69.65, diameter: 7.8, style: ButtonStyle::DarkArrowDown, tooltip: "Down — Next Page / Shift: Mute Track" },
-    ButtonGeom { id: ButtonId::Right, x: 38.50, y: 69.65, diameter: 7.8, style: ButtonStyle::DarkArrowRight, tooltip: "Right — Next Track / Next Screen" },
-    ButtonGeom { id: ButtonId::Shift, x: 49.50, y: 69.65, diameter: 7.8, style: ButtonStyle::LightGrayShift, tooltip: "SHIFT — Hold for Secondary Functions" },
-    ButtonGeom { id: ButtonId::Hyper, x: 60.50, y: 69.65, diameter: 7.8, style: ButtonStyle::SlateBlueHyper, tooltip: "HYPER — Hold for Fine Knob Control" },
-    ButtonGeom { id: ButtonId::Func5, x: 82.50, y: 69.65, diameter: 7.8, style: ButtonStyle::DarkLetter('a'), tooltip: "FUNC 5 (a) — Confirm / Activate / Hold to Erase" },
-    ButtonGeom { id: ButtonId::Func6, x: 93.50, y: 69.65, diameter: 7.8, style: ButtonStyle::DarkLetter('b'), tooltip: "FUNC 6 (b) — Track Select Overlay / Confirm" },
+    ButtonGeom {
+        id: ButtonId::Left,
+        x: 16.50,
+        y: 69.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkArrowLeft,
+        tooltip: "Left — Prev Track / Prev Screen",
+    },
+    ButtonGeom {
+        id: ButtonId::Down,
+        x: 27.50,
+        y: 69.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkArrowDown,
+        tooltip: "Down — Next Page / Shift: Mute Track",
+    },
+    ButtonGeom {
+        id: ButtonId::Right,
+        x: 38.50,
+        y: 69.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkArrowRight,
+        tooltip: "Right — Next Track / Next Screen",
+    },
+    ButtonGeom {
+        id: ButtonId::Shift,
+        x: 49.50,
+        y: 69.65,
+        diameter: 7.8,
+        style: ButtonStyle::LightGrayShift,
+        tooltip: "SHIFT — Hold for Secondary Functions",
+    },
+    ButtonGeom {
+        id: ButtonId::Hyper,
+        x: 60.50,
+        y: 69.65,
+        diameter: 7.8,
+        style: ButtonStyle::SlateBlueHyper,
+        tooltip: "HYPER — Hold for Fine Knob Control",
+    },
+    ButtonGeom {
+        id: ButtonId::Func5,
+        x: 82.50,
+        y: 69.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkLetter('a'),
+        tooltip: "FUNC 5 (a) — Confirm / Activate / Hold to Erase",
+    },
+    ButtonGeom {
+        id: ButtonId::Func6,
+        x: 93.50,
+        y: 69.65,
+        diameter: 7.8,
+        style: ButtonStyle::DarkLetter('b'),
+        tooltip: "FUNC 6 (b) — Track Select Overlay / Confirm",
+    },
 ];
 
 pub const STEP_COLS_MM: [f32; 8] = [16.50, 27.50, 38.50, 49.50, 60.50, 71.50, 82.50, 93.50];

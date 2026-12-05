@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 use tbd16_core::{ButtonId, EncoderId, Tbd16Runtime, UiAction, UiRenderSnapshot};
 
 use crate::geometry::{all_step_buttons, AUX_BUTTONS_MM, ENCODERS_MM, PANEL_W_MM};
-use crate::renderer::{FastHardwareCanvas, HardwareSurfaceRenderer, FRAME_MARGIN_RATIO};
+use crate::renderer::{FastHardwareCanvas, PanelFrame, FRAME_MARGIN_RATIO};
 
-/// Default VST/CLAP/AU editor window dimensions (clean crisp square matching the 110x110 mm TBD-16)
+/// Editor window size in logical pixels (the panel is square).
 pub const EDITOR_WIDTH: u32 = 600;
 pub const EDITOR_HEIGHT: u32 = 600;
 
-/// Retina-crisp backing resolution for the CoreGraphics/CALayer hardware canvas
+/// Backing resolution of the rendered panel, 1.5x the window size for Retina displays.
 pub const CANVAS_PX: u32 = 900;
 
 /// Discrete UI input events dispatched from the native window to `Tbd16Runtime`
@@ -50,8 +50,7 @@ struct ActiveEncoderDrag {
     pressed_at: Instant,
 }
 
-/// Platform-agnostic interactive controller + fast premultiplied-RGBA8 hardware compositor.
-/// Zero OpenGL dependency — drives native macOS CoreGraphics/CALayer directly!
+/// Turns pointer and keyboard input into `UiInputEvent`s and redraws the panel when it changes.
 pub struct Tbd16HardwareController {
     canvas: FastHardwareCanvas,
     pub last_snapshot: UiRenderSnapshot,
@@ -95,7 +94,10 @@ impl Tbd16HardwareController {
     fn norm_to_mm(nx: f32, ny: f32) -> (f32, f32) {
         let m = FRAME_MARGIN_RATIO;
         let inner = 1.0 - m * 2.0;
-        (((nx - m) / inner) * PANEL_W_MM, ((ny - m) / inner) * PANEL_W_MM)
+        (
+            ((nx - m) / inner) * PANEL_W_MM,
+            ((ny - m) / inner) * PANEL_W_MM,
+        )
     }
 
     pub fn on_mouse_move(&mut self, nx: f32, ny: f32) {
@@ -169,7 +171,7 @@ impl Tbd16HardwareController {
                 self.dirty = true;
             }
             if drag.dragged {
-                // Match official TBD-16 Web UI panel-runtime.mjs responsiveness (~2.5 px per step)
+                // One encoder step per 2.5 px of vertical drag.
                 let dy_px = (drag.last_y - ny) * (EDITOR_HEIGHT as f32);
                 drag.last_y = ny;
                 drag.accum += dy_px;
@@ -229,8 +231,8 @@ impl Tbd16HardwareController {
         events
     }
 
-    /// Updates visual state from `snapshot` and re-composites ONLY if pixels actually changed.
-    /// Returns `Some(premultiplied_rgba8)` when a new frame is ready, or `None` (0.0ms CPU!) if idle.
+    /// Takes the latest runtime state and re-composites only if something visible changed.
+    /// Returns the new premultiplied RGBA8 frame, or `None` when nothing changed.
     pub fn render_if_needed(&mut self, snapshot: Option<UiRenderSnapshot>) -> Option<&[u8]> {
         if let Some(snap) = snapshot {
             if !self.has_rendered_once
@@ -259,21 +261,26 @@ impl Tbd16HardwareController {
         let mut combined_pressed = self.mouse_pressed_buttons.clone();
         combined_pressed.extend(self.key_pressed_buttons.iter().copied());
 
-        self.canvas.composite(
-            &self.last_snapshot.oled,
-            &self.last_snapshot.leds,
-            &self.last_snapshot.encoder_angles,
-            &combined_pressed,
-            self.hovered_button,
-            self.hovered_encoder,
+        self.canvas.composite(&PanelFrame {
+            oled: &self.last_snapshot.oled,
+            leds: &self.last_snapshot.leds,
+            encoder_angles: &self.last_snapshot.encoder_angles,
+            pressed_buttons: &combined_pressed,
+            hovered_button: self.hovered_button,
+            hovered_encoder: self.hovered_encoder,
             pressed_encoder,
-        );
+        });
         self.dirty = false;
         self.has_rendered_once = true;
         Some(self.canvas.premultiplied_rgba())
     }
 
-    /// Opens native OS file dialog for the requested TBD-16 firmware/ROM/preset action
+    /// The last composited frame with straight alpha (for egui textures).
+    pub fn unpremultiplied_rgba(&self) -> Vec<u8> {
+        self.canvas.unpremultiplied_rgba()
+    }
+
+    /// Opens a native file dialog for `action`. Blocks until the user picks a file or cancels.
     pub fn pick_file_for_action(action: UiAction) -> Option<PathBuf> {
         let dialog = match action {
             UiAction::OpenFirmwareFilePicker => rfd::FileDialog::new()
@@ -329,24 +336,24 @@ pub fn hit_test_button(x_mm: f32, y_mm: f32) -> Option<ButtonId> {
     None
 }
 
-/// Renders a high-resolution PNG screenshot of the TBD-16 hardware panel headlessly
+/// Renders the panel for `runtime`'s current state to a `size_px` square PNG, without a window.
 pub fn render_panel_png(
     runtime: &mut Tbd16Runtime,
     output_path: &std::path::Path,
     size_px: u32,
 ) -> Result<(), String> {
     runtime.refresh_oled_and_leds();
-    let mut r = HardwareSurfaceRenderer::new(size_px);
-    let pressed = HashSet::new();
-    r.render(
-        &runtime.oled,
-        &runtime.leds,
-        &runtime.encoder_angles,
-        &pressed,
-        None,
-        None,
-    );
-    r.save_png(output_path)
+    let mut canvas = FastHardwareCanvas::new(size_px);
+    canvas.composite(&PanelFrame {
+        oled: &runtime.oled,
+        leds: &runtime.leds,
+        encoder_angles: &runtime.encoder_angles,
+        pressed_buttons: &HashSet::new(),
+        hovered_button: None,
+        hovered_encoder: None,
+        pressed_encoder: None,
+    });
+    canvas.save_png(output_path)
 }
 
 #[cfg(test)]
@@ -366,7 +373,10 @@ mod tests {
         for enc in ENCODERS_MM.iter() {
             let (nx, ny) = mm_to_norm(enc.x, enc.y);
             let down = ctrl.on_mouse_down(nx, ny, 1);
-            assert!(down.is_empty(), "press alone should depress knob, not fire click yet");
+            assert!(
+                down.is_empty(),
+                "press alone should depress knob, not fire click yet"
+            );
             let up = ctrl.on_mouse_up();
             assert!(
                 matches!(up.as_slice(), [UiInputEvent::EncoderClick(id)] if *id == enc.id),
@@ -382,12 +392,16 @@ mod tests {
         ctrl.on_mouse_down(nx, ny, 1);
         let drag = ctrl.on_mouse_drag(nx, ny - 0.04);
         assert!(
-            drag.iter().any(|e| matches!(e, UiInputEvent::EncoderTurn(EncoderId::Knob1, d) if *d > 0)),
+            drag.iter()
+                .any(|e| matches!(e, UiInputEvent::EncoderTurn(EncoderId::Knob1, d) if *d > 0)),
             "dragging upward should turn Knob1 clockwise, got {:?}",
             drag
         );
         let up = ctrl.on_mouse_up();
-        assert!(up.is_empty(), "releasing after drag must not emit EncoderClick");
+        assert!(
+            up.is_empty(),
+            "releasing after drag must not emit EncoderClick"
+        );
     }
 
     #[test]
@@ -399,10 +413,16 @@ mod tests {
         let step0 = all_step_buttons()[0];
         let (nx, ny) = mm_to_norm(step0.x, step0.y);
         let down = ctrl.on_mouse_down(nx, ny, 1);
-        assert!(matches!(down.as_slice(), [UiInputEvent::ButtonPress(ButtonId::Step(0))]));
+        assert!(matches!(
+            down.as_slice(),
+            [UiInputEvent::ButtonPress(ButtonId::Step(0))]
+        ));
         let up = ctrl.on_mouse_up();
         assert!(
-            matches!(up.as_slice(), [UiInputEvent::ButtonRelease(ButtonId::Step(0))]),
+            matches!(
+                up.as_slice(),
+                [UiInputEvent::ButtonRelease(ButtonId::Step(0))]
+            ),
             "mouse up should only release mouse-pressed Step(0), not keyboard Shift: {:?}",
             up
         );
@@ -410,10 +430,27 @@ mod tests {
     }
 
     #[test]
+    fn letter_buttons_are_wired_to_the_functions_their_labels_name() {
+        use crate::geometry::ButtonStyle;
+        let id_of = |c| {
+            AUX_BUTTONS_MM
+                .iter()
+                .find(|b| b.style == ButtonStyle::DarkLetter(c))
+                .map(|b| b.id)
+        };
+        assert_eq!(id_of('x'), Some(ButtonId::Func3));
+        assert_eq!(id_of('y'), Some(ButtonId::Func4));
+        assert_eq!(id_of('a'), Some(ButtonId::Func5));
+        assert_eq!(id_of('b'), Some(ButtonId::Func6));
+    }
+
+    #[test]
     fn renders_clean_hardware_frame() {
         let mut rt = Tbd16Runtime::new().expect("runtime");
-        let out = std::env::temp_dir().join("tbd16_v4_shadows.png");
+        let out = std::env::temp_dir().join(format!("zs16-render-test-{}.png", std::process::id()));
         render_panel_png(&mut rt, &out, 900).expect("render png");
-        assert!(std::fs::metadata(&out).unwrap().len() > 20_000);
+        let len = std::fs::metadata(&out).unwrap().len();
+        let _ = std::fs::remove_file(&out);
+        assert!(len > 20_000);
     }
 }

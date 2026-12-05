@@ -1,5 +1,6 @@
 pub mod firmware;
 pub mod font;
+pub mod io_jobs;
 pub mod oled;
 pub mod sdcard_library;
 pub mod sequencer;
@@ -9,8 +10,10 @@ pub mod ui_state;
 pub mod wav_loader;
 
 pub use firmware::{FirmwareInfo, FirmwareKind};
+pub use io_jobs::{FinishedRecording, IoRequest, PendingRecording, PreparedLoad};
 pub use oled::{OledFramebuffer, OLED_H, OLED_W};
-pub use sequencer::Sequencer;
+pub use sdcard_library::{SaveJob, SavedItem};
+pub use sequencer::{Sequencer, TimedMidi};
 pub use spi_api::{SpiCommandOpcode, SpiRequest, SpiResponse};
 pub use synthdefs::SynthDefinitions;
 pub use ui_state::{
@@ -19,16 +22,68 @@ pub use ui_state::{
 };
 
 #[cfg(test)]
+pub(crate) mod test_util {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// ctagSampleRom uses process-global PSRAM buffers; serializes tests that mutate the active
+    /// kit or user WAVs, or that need audible sample playback.
+    pub(crate) static SROM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn lock_sample_rom() -> MutexGuard<'static, ()> {
+        SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Creates a fresh directory unique to this process and call.
+    pub(crate) fn unique_temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tbd16_test_{}_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos,
+            n
+        ));
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        dir
+    }
+
+    /// Points user storage (presets, kits, recordings) at a per-process temp dir so tests never
+    /// touch the real user library.
+    pub(crate) fn init_test_env() {
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        ROOT.get_or_init(|| {
+            let root = unique_temp_dir("user_root");
+            std::env::set_var("TBD16_USER_ROOT", &root);
+            root
+        });
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    // ctagSampleRom uses process-global PSRAM buffers; serialize tests that mutate active kit/user WAVs
-    static SROM_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use crate::test_util::SROM_TEST_LOCK;
+
+    fn new_rt() -> Tbd16Runtime {
+        crate::test_util::init_test_env();
+        Tbd16Runtime::new().expect("runtime init")
+    }
+
+    fn midi(bytes: [u8; 3]) -> [TimedMidi; 1] {
+        [TimedMidi::new(0, bytes)]
+    }
 
     #[test]
     fn stopped_groovebox_is_completely_silent_even_with_clock_on_input() {
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        let mut rt = new_rt();
         assert!(!rt.sequencer.playing);
 
         // Test with audio input enabled (simulating 2-in/2-out FX host with loud square-wave clock on input)
@@ -50,8 +105,11 @@ mod tests {
 
     #[test]
     fn runtime_boots_renders_oled_and_plays_demo_beat() {
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
-        assert!(rt.oled.pixels.iter().any(|&p| p), "OLED framebuffer should have lit pixels");
+        let mut rt = new_rt();
+        assert!(
+            rt.oled.pixels.iter().any(|&p| p),
+            "OLED framebuffer should have lit pixels"
+        );
 
         // Press PLAY and process 1 second of audio — demo pattern should generate real sound!
         rt.press_button(ButtonId::Play);
@@ -61,8 +119,14 @@ mod tests {
         let mut right = vec![0.0f32; 4096];
         rt.process_audio(&mut left, &mut right, 44_100.0, &[], None, false);
 
-        let peak = left.iter().chain(right.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-        assert!(peak > 0.05, "expected audible demo beat output, got peak={peak}");
+        let peak = left
+            .iter()
+            .chain(right.iter())
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            peak > 0.05,
+            "expected audible demo beat output, got peak={peak}"
+        );
     }
 
     #[test]
@@ -79,19 +143,20 @@ mod tests {
         uf2[32..45].copy_from_slice(b"GrooveBoxRack");
         uf2[508..512].copy_from_slice(&0x0AB1_6F30u32.to_le_bytes());
 
-        let tmp = std::env::temp_dir().join("test_tbd16_rp2350.uf2");
+        let dir = crate::test_util::unique_temp_dir("uf2");
+        let tmp = dir.join("rp2350.uf2");
         std::fs::write(&tmp, &uf2).unwrap();
 
-        let mut rt = Tbd16Runtime::new().unwrap();
+        let mut rt = new_rt();
         let msg = rt.load_firmware_file(&tmp).expect("UF2 should load");
         assert!(msg.contains("UF2 LOADED"));
         assert_eq!(rt.firmware.version, "RP2350-ARM-S");
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn spi_api_can_list_and_switch_ctag_plugins() {
-        let mut rt = Tbd16Runtime::new().unwrap();
+        let mut rt = new_rt();
         let resp = rt.spi_command(SpiRequest::GetPlugins);
         match resp {
             SpiResponse::Ok(json) => assert!(json.contains("GrooveBoxRack")),
@@ -102,7 +167,7 @@ mod tests {
     #[test]
     fn all_16_tracks_and_every_machine_produce_clean_audio() {
         let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        let mut rt = new_rt();
         assert!(!rt.sequencer.playing);
 
         let mut failures: Vec<String> = Vec::new();
@@ -125,7 +190,9 @@ mod tests {
                 // Switch active track and machine using exact runtime path
                 rt.active_track = track_idx;
                 rt.sequencer.tracks[track_idx].machine_idx = m_idx;
-                let _ = rt.engine.set_track_machine(track_idx as u8, machine_id, 1.0);
+                let _ = rt
+                    .engine
+                    .set_track_machine(track_idx as u8, machine_id, 1.0);
                 // Flush residual tails from previous machine
                 let mut flush_l = vec![0.0f32; 4096];
                 let mut flush_r = vec![0.0f32; 4096];
@@ -135,13 +202,20 @@ mod tests {
                 let note_on = [0x90 | ch, note, 118];
                 let mut left = vec![0.0f32; 8192];
                 let mut right = vec![0.0f32; 8192];
-                rt.process_audio(&mut left, &mut right, 44_100.0, &note_on, None, false);
+                rt.process_audio(&mut left, &mut right, 44_100.0, &midi(note_on), None, false);
 
                 // Send note-off and collect release tail
                 let note_off = [0x80 | ch, note, 0];
                 let mut rel_l = vec![0.0f32; 2048];
                 let mut rel_r = vec![0.0f32; 2048];
-                rt.process_audio(&mut rel_l, &mut rel_r, 44_100.0, &note_off, None, false);
+                rt.process_audio(
+                    &mut rel_l,
+                    &mut rel_r,
+                    44_100.0,
+                    &midi(note_off),
+                    None,
+                    false,
+                );
 
                 let all_finite = left
                     .iter()
@@ -159,17 +233,6 @@ mod tests {
                     .machine_by_id(machine_id)
                     .map(|m| m.name.as_str())
                     .unwrap_or(machine_id.as_str());
-                println!(
-                    "  T{:02} {:<10} | {:<6} ({:<14}) | ch={:2} note={:2} | peak={:.4} finite={}",
-                    track_idx + 1,
-                    rt.sequencer.tracks[track_idx].name,
-                    machine_id,
-                    mname,
-                    ch,
-                    note,
-                    peak,
-                    all_finite
-                );
 
                 tested += 1;
                 if !all_finite || peak < 0.01 {
@@ -188,7 +251,7 @@ mod tests {
 
         // Also test Track 16 (Input / inp) on a clean fresh runtime (no prior reverb tail!):
         // unmute + raise level + feed 440 Hz sine wave
-        let mut rt_in = Tbd16Runtime::new().expect("runtime init for inp");
+        let mut rt_in = new_rt();
         let _ = rt_in.engine.set_track_mute(15, false);
         let _ = rt_in.engine.set_param("ch16_lev", 3200);
         let mut in_l = vec![0.0f32; 4096];
@@ -199,13 +262,20 @@ mod tests {
             in_r[i] = s;
         }
         rt_in.process_audio(&mut in_l, &mut in_r, 44_100.0, &[], None, true);
-        let inp_peak = in_l.iter().chain(in_r.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-        println!("  T16 Input      | inp    (Audio Input   ) | ext=440Hz     | peak={:.4}", inp_peak);
+        let inp_peak = in_l
+            .iter()
+            .chain(in_r.iter())
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
         if inp_peak < 0.05 {
-            failures.push(format!("T16 Input (inp) failed passthrough: peak={inp_peak:.5}"));
+            failures.push(format!(
+                "T16 Input (inp) failed passthrough: peak={inp_peak:.5}"
+            ));
         }
 
-        assert!(tested >= 33, "expected at least 33 track-machine combos, got {tested}");
+        assert!(
+            tested >= 33,
+            "expected at least 33 track-machine combos, got {tested}"
+        );
         assert!(
             failures.is_empty(),
             "Some instruments failed audio audit ({}/{} failed):\n{}",
@@ -218,25 +288,34 @@ mod tests {
     #[test]
     fn factory_sample_rom_wavetables_and_kit_switching_work() {
         let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        let mut rt = new_rt();
         let slices = rt.engine.sample_rom_slice_count();
-        println!("  Factory Sample ROM loaded slices: {slices}");
         assert!(
             slices >= 2048 + 64,
             "expected factory wavetables (2048) + samples loaded in PSRAM, got {slices}"
         );
 
         let kits_json = rt.engine.sample_kits_json();
-        println!("  Factory Kits JSON: {kits_json}");
-        assert!(kits_json.contains("def_smp") || kits_json.contains("a4_dub") || kits_json.len() > 2);
+        assert!(
+            kits_json.contains("def_smp") || kits_json.contains("a4_dub") || kits_json.len() > 2
+        );
 
         // Switch to Factory Kit 1 (A4 Dub) and trigger Rompler on Track 7 (ch 11 note 36)
         assert!(rt.engine.set_active_sample_kit(1).is_ok());
         let mut left = vec![0.0f32; 8192];
         let mut right = vec![0.0f32; 8192];
-        rt.process_audio(&mut left, &mut right, 44_100.0, &[0x9B, 36, 120], None, false);
-        let peak = left.iter().chain(right.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-        println!("  Kit 1 (A4 Dub) Rompler peak={peak:.4}");
+        rt.process_audio(
+            &mut left,
+            &mut right,
+            44_100.0,
+            &midi([0x9B, 36, 120]),
+            None,
+            false,
+        );
+        let peak = left
+            .iter()
+            .chain(right.iter())
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(peak > 0.02, "expected Kit 1 Rompler audio, got peak={peak}");
 
         // Restore Kit 0 for subsequent tests
@@ -299,45 +378,72 @@ mod tests {
     #[test]
     fn user_wav_sample_loading_resamples_and_plays_audibly() {
         let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
-        let wav48 = std::env::temp_dir().join("tbd16_user_test_48k_stereo.wav");
-        let wav24 = std::env::temp_dir().join("tbd16_user_test_24bit_mono.wav");
+        let mut rt = new_rt();
+        let dir = crate::test_util::unique_temp_dir("user_wav");
+        let wav48 = dir.join("user_test_48k_stereo.wav");
+        let wav24 = dir.join("user_test_24bit_mono.wav");
         write_test_wav_pcm16_stereo(&wav48, 48_000, 880.0, 0.35);
         write_test_wav_pcm24_mono(&wav24, 44_100, 440.0, 0.35);
 
         // Load 48kHz stereo WAV onto Track 7 (Rompler drum track, ch 11 note 36)
         rt.active_track = 6;
-        let msg1 = rt.load_firmware_file(&wav48).expect("48kHz stereo WAV should load");
-        println!("  Loaded 48kHz stereo WAV: {msg1}");
+        let msg1 = rt
+            .load_firmware_file(&wav48)
+            .expect("48kHz stereo WAV should load");
+        assert!(msg1.starts_with("WAV T7"), "{msg1}");
         assert_eq!(rt.sequencer.tracks[6].active_machine_id(), "ro");
         let mut left = vec![0.0f32; 8192];
         let mut right = vec![0.0f32; 8192];
-        rt.process_audio(&mut left, &mut right, 44_100.0, &[0x9B, 36, 120], None, false);
-        let peak1 = left.iter().chain(right.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-        println!("  User WAV #1 (48kHz stereo -> T7) peak={peak1:.4}");
-        assert!(peak1 > 0.05, "expected audible user WAV #1 playback, got peak={peak1}");
+        rt.process_audio(
+            &mut left,
+            &mut right,
+            44_100.0,
+            &midi([0x9B, 36, 120]),
+            None,
+            false,
+        );
+        let peak1 = left
+            .iter()
+            .chain(right.iter())
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            peak1 > 0.05,
+            "expected audible user WAV #1 playback, got peak={peak1}"
+        );
 
         // Load 24-bit mono WAV onto Track 13 (melodic Rompler track, ch 4 note 60)
         rt.active_track = 12;
-        let msg2 = rt.load_firmware_file(&wav24).expect("24-bit mono WAV should load");
-        println!("  Loaded 24-bit mono WAV: {msg2}");
+        let msg2 = rt
+            .load_firmware_file(&wav24)
+            .expect("24-bit mono WAV should load");
+        assert!(msg2.starts_with("WAV T13"), "{msg2}");
         assert_eq!(rt.sequencer.tracks[12].active_machine_id(), "ro");
         let mut left2 = vec![0.0f32; 8192];
         let mut right2 = vec![0.0f32; 8192];
-        rt.process_audio(&mut left2, &mut right2, 44_100.0, &[0x94, 60, 120], None, false);
-        let peak2 = left2.iter().chain(right2.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-        println!("  User WAV #2 (24-bit mono -> T13) peak={peak2:.4}");
-        assert!(peak2 > 0.05, "expected audible user WAV #2 playback, got peak={peak2}");
+        rt.process_audio(
+            &mut left2,
+            &mut right2,
+            44_100.0,
+            &midi([0x94, 60, 120]),
+            None,
+            false,
+        );
+        let peak2 = left2
+            .iter()
+            .chain(right2.iter())
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            peak2 > 0.05,
+            "expected audible user WAV #2 playback, got peak={peak2}"
+        );
 
-        let _ = std::fs::remove_file(&wav48);
-        let _ = std::fs::remove_file(&wav24);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn all_standalone_ctag_plugins_load_and_process_cleanly() {
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        let mut rt = new_rt();
         let plugins = rt.ctag_plugins.clone();
-        println!("  Testing {} standalone CTAG plugins...", plugins.len());
         let mut failed = Vec::new();
         for pid in &plugins {
             if let Err(e) = rt.switch_ctag_plugin(pid) {
@@ -352,7 +458,14 @@ mod tests {
                 left[i] = s;
                 right[i] = s;
             }
-            rt.process_audio(&mut left, &mut right, 44_100.0, &[0x90, 60, 110], None, true);
+            rt.process_audio(
+                &mut left,
+                &mut right,
+                44_100.0,
+                &midi([0x90, 60, 110]),
+                None,
+                true,
+            );
             if !left.iter().chain(right.iter()).all(|s| s.is_finite()) {
                 failed.push(format!("{pid}: non-finite audio output"));
             }
@@ -366,13 +479,19 @@ mod tests {
 
     #[test]
     fn clickable_encoders_and_shift_combinations_work() {
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        let mut rt = new_rt();
         assert_eq!(rt.screen, Screen::Sound);
         assert_eq!(rt.sequencer.tracks[0].active_machine_id(), "db");
 
         // 1. Official TBD-16: Click Knob 1 on Sound screen opens Parameter Editor overlay (LFO/Rand/Fixed)
         rt.click_encoder(EncoderId::Knob1);
-        assert_eq!(rt.overlay, Overlay::ParamEditor { param_idx: 0, col: 0 });
+        assert_eq!(
+            rt.overlay,
+            Overlay::ParamEditor {
+                param_idx: 0,
+                col: 0
+            }
+        );
         rt.turn_encoder(EncoderId::Knob1, 1); // Fixed -> Lfo
         assert_eq!(
             rt.sequencer.tracks[0].param_auto.get(&0).map(|a| a.mode),
@@ -388,15 +507,25 @@ mod tests {
         // 2. Official TBD-16: Hold Step + Turn Knob sets P-Lock; Hold Step + Click Knob clears P-Lock
         rt.press_button(ButtonId::Step(0));
         rt.turn_encoder(EncoderId::Knob2, 4);
-        assert!(rt.sequencer.tracks[0].active_pattern_data().steps[0].plocks.contains_key(&1));
+        assert!(rt.sequencer.tracks[0].active_pattern_data().steps[0]
+            .plocks
+            .contains_key(&1));
         rt.click_encoder(EncoderId::Knob2);
-        assert!(!rt.sequencer.tracks[0].active_pattern_data().steps[0].plocks.contains_key(&1));
+        assert!(!rt.sequencer.tracks[0].active_pattern_data().steps[0]
+            .plocks
+            .contains_key(&1));
         rt.release_button(ButtonId::Step(0));
 
         // 3. Official TBD-16: SHIFT + Click Knob opens MIDI CC Map overlay & routes external CC
         rt.press_button(ButtonId::Shift);
         rt.click_encoder(EncoderId::Knob2);
-        assert_eq!(rt.overlay, Overlay::MidiCcMap { param_idx: 1, col: 1 });
+        assert_eq!(
+            rt.overlay,
+            Overlay::MidiCcMap {
+                param_idx: 1,
+                col: 1
+            }
+        );
         rt.turn_encoder(EncoderId::Knob2, 1); // OFF -> CC 0
         assert_eq!(rt.sequencer.tracks[0].midi_cc_map.get(&1), Some(&0));
         rt.click_encoder(EncoderId::Knob2);
@@ -404,7 +533,7 @@ mod tests {
         // Send external MIDI CC 0 = 127 -> should move track 0 param 1 to max
         let mut l = vec![0.0f32; 64];
         let mut r = vec![0.0f32; 64];
-        rt.process_audio(&mut l, &mut r, 44_100.0, &[0xB0, 0, 127], None, false);
+        rt.process_audio(&mut l, &mut r, 44_100.0, &midi([0xB0, 0, 127]), None, false);
         assert!(rt.sequencer.tracks[0].param_values[1] > 100);
 
         // 4. Official TBD-16: SHIFT + x (Func3) opens Sound Preset Browser & scrolls/auditions presets
@@ -470,18 +599,24 @@ mod tests {
     #[test]
     fn sdcard_library_loads_all_presets_kits_samples_and_auditions() {
         let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        let mut rt = new_rt();
         let n_presets = rt.sd_library.sound_presets.len();
         let n_kits = rt.sd_library.track_kits.len();
         let n_samples = rt.sd_library.samples.len();
         let n_plugin_patches: usize = rt.sd_library.plugin_patches.values().map(|v| v.len()).sum();
-        println!(
-            "  SD Library loaded: {n_presets} sound presets, {n_kits} track kits, {n_samples} WAV samples, {n_plugin_patches} CTAG plugin patches"
+        assert!(
+            n_presets >= 40,
+            "expected >=40 sound presets, got {n_presets}"
         );
-        assert!(n_presets >= 40, "expected >=40 sound presets, got {n_presets}");
         assert!(n_kits >= 5, "expected >=5 track kits, got {n_kits}");
-        assert!(n_samples >= 150, "expected >=150 playable factory WAV samples, got {n_samples}");
-        assert!(n_plugin_patches >= 80, "expected >=80 CTAG plugin patches, got {n_plugin_patches}");
+        assert!(
+            n_samples >= 150,
+            "expected >=150 playable factory WAV samples, got {n_samples}"
+        );
+        assert!(
+            n_plugin_patches >= 80,
+            "expected >=80 CTAG plugin patches, got {n_plugin_patches}"
+        );
 
         // 1. Open Sound Preset Browser on Lead (Track 11, mo), scroll to Acid preset & audition!
         rt.active_track = 10;
@@ -491,45 +626,123 @@ mod tests {
         let mut left = vec![0.0f32; 4096];
         let mut right = vec![0.0f32; 4096];
         rt.process_audio(&mut left, &mut right, 44_100.0, &[], None, false);
-        let peak = left.iter().chain(right.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-        assert!(peak > 0.02, "expected audible Sound Preset audition, got peak={peak}");
+        let peak = left
+            .iter()
+            .chain(right.iter())
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            peak > 0.02,
+            "expected audible Sound Preset audition, got peak={peak}"
+        );
 
         // 2. Load A4 Dub Techno kit from TrackKitBrowser & verify audible trigger
-        if let Some(dub_idx) = rt.sd_library.track_kits.iter().position(|k| k.id == "a4-dub-techno") {
+        if let Some(dub_idx) = rt
+            .sd_library
+            .track_kits
+            .iter()
+            .position(|k| k.id == "a4-dub-techno")
+        {
             rt.track_kit_cursor = dub_idx;
             rt.apply_selected_track_kit();
             assert_eq!(rt.active_kit_name, "A4 Dub Techno");
             let mut l2 = vec![0.0f32; 4096];
             let mut r2 = vec![0.0f32; 4096];
-            rt.process_audio(&mut l2, &mut r2, 44_100.0, &[0x99, 36, 120], None, false);
-            let p2 = l2.iter().chain(r2.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-            assert!(p2 > 0.05, "expected A4 Dub Techno kit kick audio, got peak={p2}");
+            rt.process_audio(
+                &mut l2,
+                &mut r2,
+                44_100.0,
+                &midi([0x99, 36, 120]),
+                None,
+                false,
+            );
+            let p2 = l2
+                .iter()
+                .chain(r2.iter())
+                .fold(0.0f32, |a, &b| a.max(b.abs()));
+            assert!(
+                p2 > 0.05,
+                "expected A4 Dub Techno kit kick audio, got peak={p2}"
+            );
         }
 
         // 3. Load 14-Track Sampler kit & verify Track 1 becomes Rompler ("ro") and plays audibly
-        if let Some(smp_idx) = rt.sd_library.track_kits.iter().position(|k| k.id == "sampler") {
+        if let Some(smp_idx) = rt
+            .sd_library
+            .track_kits
+            .iter()
+            .position(|k| k.id == "sampler")
+        {
             rt.track_kit_cursor = smp_idx;
             rt.apply_selected_track_kit();
             assert_eq!(rt.sequencer.tracks[0].active_machine_id(), "ro");
             let mut l3 = vec![0.0f32; 4096];
             let mut r3 = vec![0.0f32; 4096];
-            rt.process_audio(&mut l3, &mut r3, 44_100.0, &[0x99, 36, 120], None, false);
-            let p3 = l3.iter().chain(r3.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-            assert!(p3 > 0.05, "expected 14-Track Sampler kit audio, got peak={p3}");
+            rt.process_audio(
+                &mut l3,
+                &mut r3,
+                44_100.0,
+                &midi([0x99, 36, 120]),
+                None,
+                false,
+            );
+            let p3 = l3
+                .iter()
+                .chain(r3.iter())
+                .fold(0.0f32, |a, &b| a.max(b.abs()));
+            assert!(
+                p3 > 0.05,
+                "expected 14-Track Sampler kit audio, got peak={p3}"
+            );
         }
 
         // 4. Load a bundled SD WAV sample directly onto Track 7
         rt.active_track = 6;
         rt.sd_sample_cursor = 0;
         rt.apply_selected_sd_sample();
+        let reqs = rt.take_io_requests();
+        assert!(
+            matches!(reqs.as_slice(), [IoRequest::Load(_)]),
+            "expected one Load request, got {reqs:?}"
+        );
+        for req in reqs {
+            if let IoRequest::Load(path) = req {
+                let load = PreparedLoad::prepare(&path).expect("prepare SD sample");
+                rt.apply_prepared_load(load).expect("apply SD sample");
+            }
+        }
         let mut l4 = vec![0.0f32; 4096];
         let mut r4 = vec![0.0f32; 4096];
         rt.process_audio(&mut l4, &mut r4, 44_100.0, &[], None, false);
-        let p4 = l4.iter().chain(r4.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-        assert!(p4 > 0.02, "expected bundled SD WAV audition audio, got peak={p4}");
+        let p4 = l4
+            .iter()
+            .chain(r4.iter())
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            p4 > 0.02,
+            "expected bundled SD WAV audition audio, got peak={p4}"
+        );
 
-        // 5. Switch to standalone CTAG plugin 'Claude' and cycle its SD card patches
-        rt.switch_ctag_plugin("Claude").expect("load Claude");
+        // 5. Switch to a compiled standalone CTAG plugin that has SD card patches and cycle them
+        let compiled = tbd16_dsp::available_plugin_ids();
+        let has_patches = |pid: &str| {
+            rt.sd_library
+                .plugin_patches
+                .get(pid)
+                .is_some_and(|p| p.len() >= 2)
+        };
+        let pid = ["Claude"]
+            .iter()
+            .map(|s| s.to_string())
+            .chain(
+                compiled
+                    .iter()
+                    .filter(|p| p.as_str() != "GrooveBoxRack")
+                    .cloned(),
+            )
+            .find(|p| compiled.contains(p) && rt.ctag_plugins.contains(p) && has_patches(p))
+            .expect("at least one compiled CTAG plugin with >=2 SD patches");
+        rt.switch_ctag_plugin(&pid).expect("load CTAG plugin");
+        rt.ctag_patch_idx = 0;
         rt.cycle_ctag_plugin_patch(1);
         assert_eq!(rt.ctag_patch_idx, 1);
 
@@ -538,65 +751,41 @@ mod tests {
     }
 
     #[test]
-    fn profile_all_kits_audio_and_cpu() {
+    fn all_kits_render_with_clean_headroom() {
         let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        let mut rt = new_rt();
         let n_kits = rt.sd_library.track_kits.len();
         for k_idx in 0..n_kits {
             let name = rt.sd_library.track_kits[k_idx].name.clone();
             rt.track_kit_cursor = k_idx;
-            let t0 = std::time::Instant::now();
             rt.apply_selected_track_kit();
-            let switch_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             rt.sequencer.playing = true;
             rt.sequencer.reset_playhead();
 
-            // Simulate 2 seconds at 48 kHz in 16-sample blocks (VCV Rack stress test!)
+            // 2 seconds at 48 kHz in 16-sample blocks (small host blocks, as in VCV Rack)
             let sr = 48_000.0f32;
             let blk = 16usize;
             let blocks = (sr as usize * 2) / blk;
             let mut left = vec![0.0f32; blk];
             let mut right = vec![0.0f32; blk];
             let mut peak = 0.0f32;
-            let mut sum_sq = 0.0f64;
             let mut clipped = 0usize;
-            let mut max_blk_us = 0.0f64;
-
-            let p0 = std::time::Instant::now();
             for _ in 0..blocks {
-                let b0 = std::time::Instant::now();
                 rt.process_audio(&mut left, &mut right, sr, &[], None, false);
-                let b_us = b0.elapsed().as_secs_f64() * 1e6;
-                if b_us > max_blk_us {
-                    max_blk_us = b_us;
-                }
                 for (&l, &r) in left.iter().zip(right.iter()) {
                     let a = l.abs().max(r.abs());
-                    if a > peak {
-                        peak = a;
-                    }
+                    peak = peak.max(a);
                     if a >= 0.98 {
                         clipped += 1;
                     }
-                    sum_sq += (l as f64) * (l as f64) + (r as f64) * (r as f64);
                 }
             }
-            let total_ms = p0.elapsed().as_secs_f64() * 1000.0;
-            let rms = (sum_sq / (blocks * blk * 2) as f64).sqrt();
-            let cpu_pct = (total_ms / 2000.0) * 100.0;
-            println!(
-                "  KIT[{k_idx}] {:<18} | switch={:5.1}ms | 2s_proc={:6.1}ms ({:5.1}% CPU) | max_blk={:6.1}us | peak={:.4} rms={:.4} clipped={}",
-                name, switch_ms, total_ms, cpu_pct, max_blk_us, peak, rms, clipped
-            );
             assert!(
                 peak > 0.05 && peak <= 0.985,
                 "kit '{name}' out of clean headroom bounds: peak={peak}"
             );
-            assert!(
-                clipped == 0,
-                "kit '{name}' hard-clipped {clipped} samples!"
-            );
+            assert!(clipped == 0, "kit '{name}' hard-clipped {clipped} samples!");
         }
         let _ = rt.engine.set_active_sample_kit(0);
     }
@@ -604,7 +793,7 @@ mod tests {
     #[test]
     fn daw_transport_clock_and_start_stop_sync_works() {
         let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        let mut rt = new_rt();
         assert!(!rt.sequencer.playing);
 
         // Simulate DAW transport starting at 140 BPM from beat 0.0
@@ -623,23 +812,49 @@ mod tests {
 
         // Run for 2 full beats (8 sixteenth-note steps) locked to DAW beat clock
         while beat < 2.0 {
-            rt.process_audio_synced(&mut left, &mut right, sr, &[], Some(host_bpm), Some(beat), false);
+            rt.process_audio_synced(
+                &mut left,
+                &mut right,
+                sr,
+                &[],
+                Some(host_bpm),
+                Some(beat),
+                false,
+            );
             for (&l, &r) in left.iter().zip(right.iter()) {
                 peak = peak.max(l.abs()).max(r.abs());
             }
             beat += beats_per_block;
         }
-        assert!((rt.sequencer.bpm - 140.0).abs() < 0.01, "expected host BPM 140, got {}", rt.sequencer.bpm);
+        assert!(
+            (rt.sequencer.bpm - 140.0).abs() < 0.01,
+            "expected host BPM 140, got {}",
+            rt.sequencer.bpm
+        );
         assert!(
             rt.sequencer.step_index >= 7 && rt.sequencer.step_index <= 8,
             "expected step 7..=8 at 2.0 beats, got {}",
             rt.sequencer.step_index
         );
-        assert!(peak > 0.05 && peak <= 0.985, "expected clean synced audio, got peak={peak}");
+        assert!(
+            peak > 0.05 && peak <= 0.985,
+            "expected clean synced audio, got peak={peak}"
+        );
 
         // Simulate DAW loop wrap back to beat 0.0 -> step_index must snap back to 0!
-        rt.process_audio_synced(&mut left, &mut right, sr, &[], Some(host_bpm), Some(0.0), false);
-        assert_eq!(rt.sequencer.step_index, 0, "loop wrap to beat 0.0 should snap step_index to 0");
+        rt.process_audio_synced(
+            &mut left,
+            &mut right,
+            sr,
+            &[],
+            Some(host_bpm),
+            Some(0.0),
+            false,
+        );
+        assert_eq!(
+            rt.sequencer.step_index, 0,
+            "loop wrap to beat 0.0 should snap step_index to 0"
+        );
 
         // Simulate DAW Stop -> sequencer stops and releases active notes cleanly
         rt.sequencer.playing = false;
@@ -651,7 +866,7 @@ mod tests {
     #[test]
     fn hardware_parity_arp_ratchets_micro_speed_solo_copy_global_pat_live_rec_midi_out() {
         let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        let mut rt = new_rt();
         let sr = 44_100.0f32;
         let defs = rt.defs.clone();
 
@@ -672,23 +887,17 @@ mod tests {
         }
         rt.sequencer.playing = true;
         rt.sequencer.reset_playhead();
-        let mut int_m = Vec::new();
-        let mut daw_m = Vec::new();
+        let mut int_m = Vec::with_capacity(8192);
+        let mut daw_m = Vec::with_capacity(8192);
         // Run 4 steps (0.5s @ 120 BPM = 22050 samples)
         for _ in 0..40 {
             rt.sequencer.advance_with_host_and_daw_out(
-                551,
-                sr,
-                &defs,
-                None,
-                false,
-                None,
-                &mut int_m,
-                &mut daw_m,
+                551, sr, &defs, None, false, None, &mut int_m, &mut daw_m,
             );
         }
         let arp_notes: Vec<u8> = daw_m
-            .chunks_exact(3)
+            .iter()
+            .map(|e| e.bytes)
             .filter(|c| (c[0] & 0xF0) == 0x90 && c[2] > 0)
             .map(|c| c[1])
             .collect();
@@ -709,18 +918,12 @@ mod tests {
         daw_m.clear();
         for _ in 0..30 {
             rt.sequencer.advance_with_host_and_daw_out(
-                512,
-                sr,
-                &defs,
-                None,
-                false,
-                None,
-                &mut int_m,
-                &mut daw_m,
+                512, sr, &defs, None, false, None, &mut int_m, &mut daw_m,
             );
         }
         let ratchet_hits = daw_m
-            .chunks_exact(3)
+            .iter()
+            .map(|e| e.bytes)
             .filter(|c| (c[0] & 0xF0) == 0x90 && c[1] == rt.sequencer.tracks[0].drum_note)
             .count();
         assert!(
@@ -741,22 +944,17 @@ mod tests {
         daw_m.clear();
         for _ in 0..45 {
             rt.sequencer.advance_with_host_and_daw_out(
-                512,
-                sr,
-                &defs,
-                None,
-                false,
-                None,
-                &mut int_m,
-                &mut daw_m,
+                512, sr, &defs, None, false, None, &mut int_m, &mut daw_m,
             );
         }
         let t0_hits = daw_m
-            .chunks_exact(3)
+            .iter()
+            .map(|e| e.bytes)
             .filter(|c| (c[0] & 0xF0) == 0x90 && c[1] == rt.sequencer.tracks[0].drum_note)
             .count();
         let t1_hits = daw_m
-            .chunks_exact(3)
+            .iter()
+            .map(|e| e.bytes)
             .filter(|c| (c[0] & 0xF0) == 0x90 && c[1] == rt.sequencer.tracks[1].drum_note)
             .count();
         assert!(
@@ -789,14 +987,7 @@ mod tests {
         // Advance past step 16 bar boundary -> all 16 tracks switch to P5 (index 4)!
         for _ in 0..30 {
             rt.sequencer.advance_with_host_and_daw_out(
-                512,
-                sr,
-                &defs,
-                None,
-                false,
-                None,
-                &mut int_m,
-                &mut daw_m,
+                512, sr, &defs, None, false, None, &mut int_m, &mut daw_m,
             );
         }
         assert_eq!(rt.sequencer.pending_global_pattern, None);
@@ -810,15 +1001,27 @@ mod tests {
         rt.sequencer.tracks[8].current_step = 3;
         let mut l = vec![0.0f32; 64];
         let mut r = vec![0.0f32; 64];
-        rt.process_audio_synced(&mut l, &mut r, sr, &[0x90, 64, 115], None, None, false);
+        rt.process_audio_synced(
+            &mut l,
+            &mut r,
+            sr,
+            &midi([0x90, 64, 115]),
+            None,
+            None,
+            false,
+        );
         assert!(rt.sequencer.tracks[8].patterns[0].steps[3].active);
         assert_eq!(rt.sequencer.tracks[8].patterns[0].steps[3].note, 64);
         rt.turn_encoder(EncoderId::Knob2, 3);
-        assert!(rt.sequencer.tracks[8].patterns[0].steps[3].plocks.contains_key(&1));
+        assert!(rt.sequencer.tracks[8].patterns[0].steps[3]
+            .plocks
+            .contains_key(&1));
 
         // 7. External MIDI machine routes exclusively to DAW MIDI Out
         rt.sequencer.midi_out_all_tracks = false;
-        rt.sequencer.tracks[8].available_machines.push("extsynth".to_string());
+        rt.sequencer.tracks[8]
+            .available_machines
+            .push("extsynth".to_string());
         let ext_pos = rt.sequencer.tracks[8]
             .available_machines
             .iter()
@@ -831,7 +1034,8 @@ mod tests {
         rt.process_audio_synced(&mut l, &mut r, sr, &[], None, None, false);
         assert!(
             rt.daw_midi_out
-                .chunks_exact(3)
+                .iter()
+                .map(|e| e.bytes)
                 .any(|c| (c[0] & 0xF0) == 0x90 && c[1] == 60),
             "expected extsynth to emit DAW MIDI NoteOn 60, got {:?}",
             rt.daw_midi_out
@@ -849,13 +1053,21 @@ mod tests {
             rec_r[i] = v;
         }
         rt.process_audio_synced(&mut rec_l, &mut rec_r, 48_000.0, &[], None, None, false);
-        let rec_msg = rt.finish_input_sampling().expect("input sampling should succeed");
+        let rec_msg = rt
+            .finish_input_sampling()
+            .expect("input sampling should succeed");
         assert!(rec_msg.contains("SAMPLED"));
         let mut play_l = vec![0.0f32; 4096];
         let mut play_r = vec![0.0f32; 4096];
         rt.process_audio_synced(&mut play_l, &mut play_r, sr, &[], None, None, false);
-        let rec_peak = play_l.iter().chain(play_r.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
-        assert!(rec_peak > 0.05, "expected audible playback of sampled input, got peak={rec_peak}");
+        let rec_peak = play_l
+            .iter()
+            .chain(play_r.iter())
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            rec_peak > 0.05,
+            "expected audible playback of sampled input, got peak={rec_peak}"
+        );
 
         // 9. Multi-page FX1/FX2/Master Compressor parameter wiring
         rt.screen = Screen::Fx1;

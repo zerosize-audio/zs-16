@@ -25,7 +25,7 @@ A TBD-compatible groovebox plugin: VST3, CLAP, AUv2 (macOS) and a standalone app
 
 ## Status
 
-Early. It builds, runs and passes its tests on macOS (Apple Silicon). Linux should build but is untested. Windows does not build yet: the C++ glue uses `posix_memalign`. See [Known issues](#known-issues) before using it in a session you care about.
+Early. It builds, runs and passes its tests on macOS (Apple Silicon). The Linux and Windows code paths have never been built or run on those systems: the egui editor type-checks on macOS, and the C++ platform shims and the CMake MSVC branch have only been reviewed. Expect fixes to be needed there, especially MSVC. See [Known issues](#known-issues).
 
 There are no prebuilt binaries yet. Build from source.
 
@@ -53,7 +53,7 @@ git submodule update --init --recursive
 Run the tests:
 
 ```bash
-cargo test -p tbd16-dsp -p tbd16-core
+cargo test --workspace
 ```
 
 Build every plugin format:
@@ -62,7 +62,7 @@ Build every plugin format:
 cargo run -p xtask -- bundle-all
 ```
 
-The bundles land in `target/bundled/`:
+The bundles land in `target/bundled/` (or under `$CARGO_TARGET_DIR`):
 
 | File | Copy to (macOS) |
 | --- | --- |
@@ -77,7 +77,7 @@ The bundles are ad-hoc signed, not notarized. If macOS blocks a bundle, clear th
 xattr -cr ~/Library/Audio/Plug-Ins/VST3/ZS-16.vst3
 ```
 
-Each bundle carries the upstream factory SD-card library and `sample-rom.tbd` in `Contents/Resources`, about 36 MB. The dadamachines WebUI (`sdcard_image/www`) is left out on purpose: it is proprietary and not covered by the GPL.
+Each bundle carries the upstream factory SD-card library and `sample-rom.tbd` in `Contents/Resources`, about 36 MB. A CLAP plugin on Linux or Windows is a single file, so it has no `Resources` folder; point `$TBD16_SDCARD_ROOT` at the assets or put them in the user folder listed below. The dadamachines WebUI (`sdcard_image/www`) is left out on purpose: it is proprietary and not covered by the GPL.
 
 ## Playing it
 
@@ -107,9 +107,11 @@ At startup the engine looks for `sdcard_image/` and `sample-rom.tbd` in this ord
 1. `$TBD16_SDCARD_ROOT`
 2. the plugin bundle's `Contents/Resources`
 3. `vendor/ctag-tbd` in this checkout, for development
-4. `~/Library/Application Support/zerosize-audio/ZS-16` or `~/.zs-16`
+4. `~/Library/Application Support/zerosize-audio/ZS-16` (macOS), `%APPDATA%\zerosize-audio\ZS-16` (Windows), `$XDG_DATA_HOME/zerosize-audio/ZS-16` or `~/.zs-16` (Linux)
 
-Presets and kits you save go to `…/ZS-16/user`.
+If nothing is found the plugin still loads; the OLED shows a warning and the sample machines stay silent.
+
+Presets and kits you save go to a `user` folder: `~/Library/Application Support/zerosize-audio/ZS-16/user` on macOS, `%APPDATA%\zerosize-audio\ZS-16\user` on Windows, `~/.zs-16/user` on Linux. Set `$TBD16_USER_ROOT` to use another folder.
 
 ## How it is put together
 
@@ -131,14 +133,10 @@ cargo run --release --bin tbd16-standalone -- --screenshot menu.png --screen pro
 
 ## Known issues
 
-A pre-release review found these. They are not fixed yet:
-
-- **Audio dropouts during file loads.** The audio thread and the editor share one mutex. Loading a sample, ROM or kit, or saving one, holds that mutex and stalls `process()`.
-- **macOS editor lifetime.** A file dialog opened from the editor can re-enter the editor's tick callback. Closing the plugin window while a dialog is open can crash the host.
-- **Untrusted input can crash the host.** Restored or dropped project state is not validated, and a WAV with a bogus sample rate can trigger a huge allocation.
-- **Sequencer timing.** Parameter locks never revert to the base value. At large buffer sizes the free-running clock can skip or double-fire steps. MIDI in and out is quantized to the start of the audio block.
-- **Shared engine state.** Sample ROM and kit state in the C++ layer is process-global, so two plugin instances affect each other.
-- **Keyboard `X`/`Y`.** These keys press the panel buttons labelled `y`/`x`. The labels and the mapping disagree.
+- **Some loads can drop a block of audio.** File reading, WAV decoding and saving run outside the lock the audio thread uses. A few steps inside the upstream C++ engine still touch the disk while holding it: applying a sample ROM, switching a kit or CTAG plugin, and registering a user WAV. While one of those runs, the plugin outputs silence for that block instead of stalling the host.
+- **Instances share engine state.** Sample-ROM and kit data in the C++ layer are process-wide, as on the hardware. Access is locked, so two instances are safe, but loading a ROM in one changes it for the other.
+- **Timing grid.** MIDI reaches the engine on its 32-frame (0.7 ms at 44.1 kHz) block grid, and the plugin reports one block of latency to the host.
+- **Not notarized.** macOS bundles are ad-hoc signed; see the `xattr` note above.
 
 ## Credits and licence
 

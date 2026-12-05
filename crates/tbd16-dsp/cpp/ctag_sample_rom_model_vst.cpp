@@ -1,15 +1,29 @@
-// Dynamic-sdcardRoot + case-insensitive WAV + live user-WAV override of ctagSampleRomModel
-// for desktop VST3/CLAP/AUv2/Standalone bundles (eliminates hardcoded "../../sdcard_image").
+// Replacement for the upstream helpers/ctagSampleRomModel.cpp used by the desktop VST3/CLAP
+// builds. Differences from upstream:
+//   * paths are built from the runtime CTAG::RESOURCES::sdcardRoot instead of the hardcoded
+//     "../../sdcard_image";
+//   * kit files are resolved user-dir-first, then factory; WAV names are matched as .wav or .WAV;
+//   * live user-WAV overrides (ctag_vst_register_user_wav) and an active sample-bank override
+//     (ctag_vst_set_active_sample_bank) layered over the kit descriptors.
+//
+// Threading: everything in this file reads process-global state (sdcardRoot, the overrides
+// below). ctag_ffi.cpp guarantees that every caller holds the global sample-state lock
+// (g_sample_mutex): shared for readers, exclusive for mutators. g_srom_model_mutex is an extra
+// inner lock for the override tables. Nothing here runs at audio rate: sound processors only
+// touch the ctagSampleRom static slice tables, never this model.
 
 #include "helpers/ctagSampleRomModel.hpp"
 #include "ctagResources.hpp"
+#include "ctag_vst_internal.h"
 #include "rapidjson/writer.h"
 
+#include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <map>
 #include <mutex>
 #include <string>
-#include <sys/stat.h>
+#include <system_error>
 #include <vector>
 
 #define SAMPLE_ROM_DEFINITION_FILE "sample_rom.json"
@@ -40,13 +54,15 @@ std::string factory_kits_dir() {
     return sdcard_root() + "/factory/kits";
 }
 
+bool path_exists(const std::string &path) {
+    std::error_code ec;
+    return std::filesystem::exists(path, ec) && !ec;
+}
+
 std::string resolve_kit_file(const std::string &filename) {
-    struct stat st{};
     std::string userKit = user_kits_dir() + "/" + filename;
-    if (stat(userKit.c_str(), &st) == 0) return userKit;
-    std::string factoryKit = factory_kits_dir() + "/" + filename;
-    if (stat(factoryKit.c_str(), &st) == 0) return factoryKit;
-    return factoryKit;
+    if (path_exists(userKit)) return userKit;
+    return factory_kits_dir() + "/" + filename;
 }
 
 std::string resolve_wav_case_insensitive(const std::string &dir, const std::string &stem) {
@@ -55,47 +71,58 @@ std::string resolve_wav_case_insensitive(const std::string &dir, const std::stri
         std::string tail = stem.substr(stem.size() - 4);
         if (tail == ".wav" || tail == ".WAV") {
             std::string direct = dir + "/" + stem;
-            if (std::filesystem::exists(direct)) return direct;
+            if (path_exists(direct)) return direct;
         }
     }
     std::string lower = dir + "/" + stem + ".wav";
-    if (std::filesystem::exists(lower)) return lower;
+    if (path_exists(lower)) return lower;
     std::string upper = dir + "/" + stem + ".WAV";
-    if (std::filesystem::exists(upper)) return upper;
+    if (path_exists(upper)) return upper;
     return lower;
+}
+
+void log_exception(const char *fn, const char *what) noexcept {
+    std::fprintf(stderr, "[tbd16-dsp] %s: C++ exception: %s\n", fn, what ? what : "unknown");
 }
 
 } // namespace
 
+// Exception barrier: nothing may unwind across the C ABI.
 extern "C" {
 
-void ctag_vst_set_active_sample_bank(int bank_index) {
-    std::lock_guard<std::mutex> lk(g_srom_model_mutex);
-    g_override_smp_bank = bank_index;
-}
-
-void ctag_vst_set_active_wt_bank(int bank_index) {
-    std::lock_guard<std::mutex> lk(g_srom_model_mutex);
-    g_override_wt_bank = bank_index;
-}
-
-void ctag_vst_register_user_wav(uint32_t sample_slot, const char *full_path, uint32_t nsamples, uint32_t data_offset, const char *display_name) {
-    std::lock_guard<std::mutex> lk(g_srom_model_mutex);
-    if (!full_path || full_path[0] == '\0' || nsamples == 0) {
-        g_user_sample_overrides.erase(sample_slot);
-        return;
+int ctag_vst_set_active_sample_bank(int bank_index) {
+    try {
+        std::lock_guard<std::mutex> lk(g_srom_model_mutex);
+        g_override_smp_bank = bank_index;
+        return 0;
+    } catch (const std::exception &e) {
+        log_exception(__func__, e.what());
+    } catch (...) {
+        log_exception(__func__, nullptr);
     }
-    UserWavOverride ov;
-    ov.full_path = full_path;
-    ov.nsamples = nsamples;
-    ov.data_offset = data_offset;
-    ov.display_name = display_name ? display_name : "UserSample";
-    g_user_sample_overrides[sample_slot] = std::move(ov);
+    return -99;
 }
 
-void ctag_vst_clear_user_wavs(void) {
-    std::lock_guard<std::mutex> lk(g_srom_model_mutex);
-    g_user_sample_overrides.clear();
+int ctag_vst_register_user_wav(uint32_t sample_slot, const char *full_path, uint32_t nsamples, uint32_t data_offset, const char *display_name) {
+    try {
+        std::lock_guard<std::mutex> lk(g_srom_model_mutex);
+        if (!full_path || full_path[0] == '\0' || nsamples == 0) {
+            g_user_sample_overrides.erase(sample_slot);
+            return 0;
+        }
+        UserWavOverride ov;
+        ov.full_path = full_path;
+        ov.nsamples = nsamples;
+        ov.data_offset = data_offset;
+        ov.display_name = display_name ? display_name : "UserSample";
+        g_user_sample_overrides[sample_slot] = std::move(ov);
+        return 0;
+    } catch (const std::exception &e) {
+        log_exception(__func__, e.what());
+    } catch (...) {
+        log_exception(__func__, nullptr);
+    }
+    return -99;
 }
 
 } // extern "C"
@@ -112,10 +139,10 @@ ctagSampleRomModel::ctagSampleRomModel() {
 
 bool ctagSampleRomModel::IsSampleRomSDValid() {
     std::string root = sdcard_root();
-    if (!std::filesystem::exists(root)) return false;
-    if (!std::filesystem::is_directory(root)) return false;
-    std::string resolved = resolve_kit_file(SAMPLE_ROM_DEFINITION_FILE);
-    return std::filesystem::exists(resolved);
+    if (root.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec) || ec) return false;
+    return path_exists(resolve_kit_file(SAMPLE_ROM_DEFINITION_FILE));
 }
 
 uint32_t ctagSampleRomModel::GetTotalNumberWTBanks() {

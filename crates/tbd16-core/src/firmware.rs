@@ -1,5 +1,71 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+/// Largest firmware image (.uf2 / .bin) that will be read.
+pub const MAX_FIRMWARE_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest JSON manifest/preset/project file that will be read.
+pub const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Reads `path` fully, failing if it is larger than `cap` bytes.
+pub(crate) fn read_capped(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>, String> {
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to read {what}: {e}"))?
+        .len();
+    if len > cap {
+        return Err(format!(
+            "{what} too large ({} MB > {} MB)",
+            len / (1024 * 1024),
+            cap / (1024 * 1024)
+        ));
+    }
+    let f = std::fs::File::open(path).map_err(|e| format!("Failed to read {what}: {e}"))?;
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read {what}: {e}"))?;
+    if buf.len() as u64 > cap {
+        return Err(format!("{what} too large"));
+    }
+    Ok(buf)
+}
+
+/// Reads at most the first `n` bytes of `path` (for magic-number sniffing).
+fn read_header(path: &Path, n: u64) -> Result<Vec<u8>, String> {
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = Vec::with_capacity(n as usize);
+    f.take(n).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// Resolves a path referenced by a firmware manifest relative to the manifest's folder.
+///
+/// Only relative paths made of normal components are accepted (no absolute paths, drive
+/// prefixes or `..`), and the canonicalized result must stay inside the canonicalized folder
+/// (so symlinks cannot escape it either). The target must exist.
+pub fn resolve_manifest_relative_path(base_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    if rel.is_empty()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(format!(
+            "Manifest path '{rel}' must be relative and stay inside its folder"
+        ));
+    }
+    let base = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Manifest folder not accessible: {e}"))?;
+    let full = base
+        .join(rel_path)
+        .canonicalize()
+        .map_err(|e| format!("Manifest path '{rel}' not found: {e}"))?;
+    if !full.starts_with(&base) {
+        return Err(format!("Manifest path '{rel}' escapes the manifest folder"));
+    }
+    Ok(full)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FirmwareKind {
@@ -114,7 +180,9 @@ pub fn inspect_firmware_path(path: &Path) -> Result<LoadedArtifact, String> {
 
     if path.is_dir() {
         if path.join("factory/synthdefinitions.json").exists()
-            || path.join("sdcard_image/factory/synthdefinitions.json").exists()
+            || path
+                .join("sdcard_image/factory/synthdefinitions.json")
+                .exists()
         {
             let root = if path.join("sdcard_image").exists() {
                 path.join("sdcard_image")
@@ -150,9 +218,9 @@ pub fn inspect_firmware_path(path: &Path) -> Result<LoadedArtifact, String> {
         "bin" => parse_esp32_bin(path),
         "json" => parse_json_artifact(path),
         _ => {
-            // Try sniffing magic bytes
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            if bytes.len() >= 512 && &bytes[0..4] == b"UF2\n" {
+            // Try sniffing magic bytes (only the header is read)
+            let bytes = read_header(path, 4)?;
+            if bytes.len() >= 4 && &bytes[0..4] == b"UF2\n" {
                 parse_uf2(path)
             } else if !bytes.is_empty() && bytes[0] == 0xE9 {
                 parse_esp32_bin(path)
@@ -168,8 +236,8 @@ pub fn inspect_firmware_path(path: &Path) -> Result<LoadedArtifact, String> {
 }
 
 fn parse_uf2(path: &Path) -> Result<LoadedArtifact, String> {
-    let data = std::fs::read(path).map_err(|e| format!("Failed to read UF2: {e}"))?;
-    if data.len() < 512 || data.len() % 512 != 0 {
+    let data = read_capped(path, MAX_FIRMWARE_BYTES, "UF2")?;
+    if data.len() < 512 || !data.len().is_multiple_of(512) {
         return Err(format!(
             "Invalid UF2 size ({} bytes; must be multiple of 512)",
             data.len()
@@ -226,7 +294,7 @@ fn parse_uf2(path: &Path) -> Result<LoadedArtifact, String> {
 }
 
 fn parse_esp32_bin(path: &Path) -> Result<LoadedArtifact, String> {
-    let data = std::fs::read(path).map_err(|e| format!("Failed to read .bin: {e}"))?;
+    let data = read_capped(path, MAX_FIRMWARE_BYTES, ".bin")?;
     if data.len() < 32 {
         return Err("Binary file too small to be ESP32-P4 firmware".to_string());
     }
@@ -274,7 +342,8 @@ fn parse_esp32_bin(path: &Path) -> Result<LoadedArtifact, String> {
 }
 
 fn parse_json_artifact(path: &Path) -> Result<LoadedArtifact, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("Failed to read JSON: {e}"))?;
+    let bytes = read_capped(path, MAX_JSON_BYTES, "JSON")?;
+    let raw = String::from_utf8(bytes).map_err(|_| "JSON is not valid UTF-8".to_string())?;
     let val: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON: {e}"))?;
 
@@ -303,13 +372,78 @@ fn read_cstr(slice: &[u8]) -> String {
 }
 
 fn sniff_ctag_plugin_name(data: &[u8]) -> Option<String> {
-    if data.windows(b"GrooveBoxRack".len()).any(|w| w == b"GrooveBoxRack") {
+    if data
+        .windows(b"GrooveBoxRack".len())
+        .any(|w| w == b"GrooveBoxRack")
+    {
         return Some("GrooveBoxRack".to_string());
     }
-    for known in ["DrumRack", "MIPlaits", "MIBraids", "MIRings", "MIClouds", "TBD03"] {
+    for known in [
+        "DrumRack", "MIPlaits", "MIBraids", "MIRings", "MIClouds", "TBD03",
+    ] {
         if data.windows(known.len()).any(|w| w == known.as_bytes()) {
             return Some(known.to_string());
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io_jobs::PreparedLoad;
+    use crate::test_util::unique_temp_dir;
+
+    #[test]
+    fn manifest_paths_cannot_escape_the_manifest_folder() {
+        let root = unique_temp_dir("manifest");
+        let fw = root.join("fw");
+        std::fs::create_dir_all(fw.join("lib")).unwrap();
+        std::fs::write(fw.join("lib/ok.dylib"), b"not really a dylib").unwrap();
+        std::fs::write(root.join("evil.dylib"), b"outside").unwrap();
+
+        assert!(resolve_manifest_relative_path(&fw, "lib/ok.dylib").is_ok());
+        assert!(resolve_manifest_relative_path(&fw, "./lib/ok.dylib").is_ok());
+        for bad in [
+            "../evil.dylib",
+            "lib/../../evil.dylib",
+            "",
+            root.join("evil.dylib").to_str().unwrap(),
+        ] {
+            assert!(
+                resolve_manifest_relative_path(&fw, bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("evil.dylib"), fw.join("link.dylib")).unwrap();
+            let err = resolve_manifest_relative_path(&fw, "link.dylib").unwrap_err();
+            assert!(err.contains("escapes"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_with_traversing_dylib_is_rejected_before_loading() {
+        let root = unique_temp_dir("manifest_load");
+        let fw = root.join("fw");
+        std::fs::create_dir_all(&fw).unwrap();
+        std::fs::write(root.join("evil.dylib"), b"outside").unwrap();
+        let manifest = fw.join("firmware.json");
+        std::fs::write(&manifest, br#"{"name":"x","dylib":"../evil.dylib"}"#).unwrap();
+        let err = PreparedLoad::prepare(&manifest).unwrap_err();
+        assert!(err.contains("inside its folder"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_firmware_json_is_rejected() {
+        let root = unique_temp_dir("big_json");
+        let p = root.join("huge.json");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(MAX_JSON_BYTES + 1).unwrap();
+        assert!(inspect_firmware_path(&p).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

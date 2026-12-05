@@ -38,7 +38,13 @@ impl OledFramebuffer {
             for (col, bits) in glyph_5x7(ch).iter().enumerate() {
                 for row in 0..7 {
                     if (bits >> row) & 1 != 0 {
-                        self.fill_rect(x0 + col as i32 * scale, y + row * scale, scale, scale, true);
+                        self.fill_rect(
+                            x0 + col as i32 * scale,
+                            y + row * scale,
+                            scale,
+                            scale,
+                            true,
+                        );
                     }
                 }
             }
@@ -129,7 +135,7 @@ impl OledFramebuffer {
             for (c_idx, col_bits) in cols.iter().enumerate() {
                 for row in 0..7 {
                     if (col_bits >> row) & 1 != 0 {
-                        self.set(cx + c_idx as i32, y + row as i32, on);
+                        self.set(cx + c_idx as i32, y + row, on);
                     }
                 }
             }
@@ -142,10 +148,11 @@ impl OledFramebuffer {
 
     pub fn draw_text_centered(&mut self, cx: i32, y: i32, max_chars: usize, text: &str, on: bool) {
         let clipped: String = text.chars().take(max_chars).collect();
-        let width = if clipped.is_empty() {
+        let n_chars = clipped.chars().count();
+        let width = if n_chars == 0 {
             0
         } else {
-            (clipped.len() * CHAR_ADVANCE - 1) as i32
+            (n_chars * CHAR_ADVANCE - 1) as i32
         };
         self.draw_text(cx - width / 2, y, &clipped, on);
     }
@@ -177,7 +184,11 @@ impl OledFramebuffer {
                 }
                 (last + 1).max(3)
             };
-            let next_w = if glyphs.is_empty() { w } else { total_w + 1 + w };
+            let next_w = if glyphs.is_empty() {
+                w
+            } else {
+                total_w + 1 + w
+            };
             if next_w > max_px {
                 break;
             }
@@ -189,11 +200,10 @@ impl OledFramebuffer {
         }
         let mut x = cx - (total_w as i32) / 2;
         for (cols, w) in glyphs {
-            for c_idx in 0..w {
-                let col_bits = cols[c_idx];
+            for (c_idx, col_bits) in cols.iter().take(w).enumerate() {
                 for row in 0..7 {
                     if (col_bits >> row) & 1 != 0 {
-                        self.set(x + c_idx as i32, y + row as i32, on);
+                        self.set(x + c_idx as i32, y + row, on);
                     }
                 }
             }
@@ -355,6 +365,10 @@ impl OledFramebuffer {
     }
 
     /// Renders the standard TBD-16 top 3 header rows (track/title, BPM, Play/Stop + 16-track bar, mode/len/pattern, page + 16-step dots)
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public renderer API shared with the UI crate"
+    )]
     pub fn draw_groovebox_header(
         &mut self,
         track_num_1based: usize,

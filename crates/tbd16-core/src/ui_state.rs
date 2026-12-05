@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use tbd16_dsp::{available_plugin_ids, CtagEngine, CtagParamSpec};
 
-use crate::firmware::{inspect_firmware_path, FirmwareInfo, FirmwareKind, LoadedArtifact};
+use crate::firmware::{FirmwareInfo, FirmwareKind};
+use crate::io_jobs::{IoRequest, RecordedInput};
 use crate::oled::{OledFramebuffer, OledParamColumn};
 use crate::sdcard_library::{SdCardLibrary, SoundPresetEntry};
 use crate::sequencer::{
-    ParamAutoMode, ParamAutomation, Sequencer, NUM_PATTERNS, NUM_TRACKS,
+    param_cc, sort_timed_midi, ParamAutoMode, Sequencer, TimedMidi, NUM_PATTERNS, NUM_TRACKS,
 };
 use crate::spi_api::{execute_spi_command, SpiRequest, SpiResponse};
 use crate::synthdefs::{ParamGraphic, SynthDefinitions};
@@ -49,16 +49,18 @@ impl EncoderId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RecordMode {
     Off,
     Live,
+    #[default]
     Step,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Screen {
     BootSplash,
+    #[default]
     Sound,
     TrackMixer,
     TrackParams,
@@ -98,6 +100,7 @@ pub enum UiAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GlobalFxState {
     pub input_level: i32,
     pub delay_level: i32,
@@ -158,6 +161,40 @@ fn def_comp_rel() -> i32 {
     1600
 }
 
+impl GlobalFxState {
+    /// Clamps every value into the engine's 0..=4095 parameter range.
+    pub fn sanitize(&mut self) {
+        for v in [
+            &mut self.input_level,
+            &mut self.delay_level,
+            &mut self.reverb_level,
+            &mut self.master_level,
+            &mut self.master_drive,
+            &mut self.comp_mix,
+            &mut self.comp_thresh,
+            &mut self.comp_ratio,
+            &mut self.comp_atk,
+            &mut self.comp_rel,
+            &mut self.comp_gain,
+            &mut self.fx1_time,
+            &mut self.fx1_feedback,
+            &mut self.fx1_width,
+            &mut self.fx1_base,
+            &mut self.fx1_fx_send,
+            &mut self.fx1_filter_width,
+            &mut self.fx1_input_hp,
+            &mut self.fx2_time,
+            &mut self.fx2_lp,
+            &mut self.fx2_diffuse,
+            &mut self.fx2_input_gain,
+            &mut self.fx2_predelay,
+            &mut self.fx2_hp,
+        ] {
+            *v = (*v).clamp(0, 4095);
+        }
+    }
+}
+
 impl Default for GlobalFxState {
     fn default() -> Self {
         Self {
@@ -195,23 +232,12 @@ impl Default for GlobalFxState {
 }
 
 /// LED state exported every UI frame so the skeuomorphic hardware panel renders exact LED colors/bloom.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HardwareLeds {
     pub func1_rgb: [u8; 3],
     pub func2_rgb: [u8; 3],
     pub rec_led_rgb: [u8; 3],
     pub step_rgb: [[u8; 3]; 16],
-}
-
-impl Default for HardwareLeds {
-    fn default() -> Self {
-        Self {
-            func1_rgb: [0, 0, 0],
-            func2_rgb: [0, 0, 0],
-            rec_led_rgb: [0, 0, 0],
-            step_rgb: [[0, 0, 0]; 16],
-        }
-    }
 }
 
 pub const PROJECT_MENU_ITEMS: &[&str] = &[
@@ -234,13 +260,20 @@ pub const PROJECT_MENU_ITEMS: &[&str] = &[
     "RESET GROOVEBOX FW",
 ];
 
+/// Persistent project state (host session / project file). Transient playback state is never
+/// serialized; use [`Tbd16Runtime::snapshot_json`] / [`Tbd16Runtime::restore_snapshot_json`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tbd16Snapshot {
     pub sequencer: Sequencer,
+    #[serde(default)]
     pub global_fx: GlobalFxState,
+    #[serde(default)]
     pub active_track: usize,
+    #[serde(default)]
     pub active_plugin_id: String,
+    #[serde(default)]
     pub record_mode: RecordMode,
+    #[serde(default)]
     pub screen: Screen,
 }
 
@@ -306,6 +339,14 @@ pub struct Tbd16Runtime {
     pub input_record_buf: Vec<f32>,
     pub input_record_sr: f32,
     pub user_rec_counter: u32,
+    /// Track the current input recording will be assigned to.
+    pub(crate) input_record_track: usize,
+    /// Stopped recording waiting for [`Tbd16Runtime::take_pending_recording`].
+    pub(crate) pending_recording: Option<RecordedInput>,
+    /// Last host sample rate seen by the audio path (used to size the record buffer).
+    pub(crate) last_sample_rate: f32,
+    /// Disk I/O requested by UI actions, serviced outside the lock by the editor.
+    pub(crate) io_requests: Vec<IoRequest>,
 
     // Held modifier / tactile button states
     pub shift_held: bool,
@@ -331,10 +372,21 @@ pub struct Tbd16Runtime {
     // Monotonic revision bumped only on user edits (avoids 60Hz JSON serialization!)
     pub state_rev: u64,
 
-    // Reusable audio-thread MIDI buffers (avoids allocations in audio callback)
-    midi_scratch: Vec<u8>,
-    pub daw_midi_out: Vec<u8>,
+    // Reusable audio-thread MIDI buffer (avoids allocations in audio callback)
+    pub(crate) midi_scratch: Vec<TimedMidi>,
+    /// MIDI for the host's MIDI output, stamped with offsets inside the current block (events
+    /// produced outside processing, e.g. by [`Tbd16Runtime::stop_all_notes`], use offset 0).
+    /// The core only appends; the plugin drains it after each `process_audio_synced`.
+    pub daw_midi_out: Vec<TimedMidi>,
 }
+
+/// Capacity of the internal per-block MIDI scratch buffer.
+pub(crate) const MIDI_SCRATCH_CAPACITY: usize = 4096;
+/// Capacity reserved for [`Tbd16Runtime::daw_midi_out`].
+pub const DAW_MIDI_OUT_CAPACITY: usize = 8192;
+/// If the host stops draining `daw_midi_out`, the oldest events beyond this count are dropped
+/// at the start of a block so the buffer never reallocates on the audio thread.
+const DAW_MIDI_OUT_SOFT_LIMIT: usize = DAW_MIDI_OUT_CAPACITY / 2;
 
 impl Tbd16Runtime {
     pub fn new() -> Result<Self, String> {
@@ -351,7 +403,9 @@ impl Tbd16Runtime {
                 .and_then(|s| s.to_str())
                 .unwrap_or("sample-rom.tbd")
                 .to_string();
-            fw.sample_rom_bytes = std::fs::metadata(rom).map(|m| m.len() as usize).unwrap_or(0);
+            fw.sample_rom_bytes = std::fs::metadata(rom)
+                .map(|m| m.len() as usize)
+                .unwrap_or(0);
         }
 
         let sd_library = SdCardLibrary::load(engine.sdcard_root(), &defs);
@@ -395,6 +449,10 @@ impl Tbd16Runtime {
             input_record_buf: Vec::new(),
             input_record_sr: 44_100.0,
             user_rec_counter: 0,
+            input_record_track: 0,
+            pending_recording: None,
+            last_sample_rate: 48_000.0,
+            io_requests: Vec::with_capacity(16),
             shift_held: false,
             hyper_held: false,
             func3_held: false,
@@ -409,9 +467,17 @@ impl Tbd16Runtime {
             peak_l: 0.0,
             peak_r: 0.0,
             state_rev: 1,
-            midi_scratch: Vec::with_capacity(512),
-            daw_midi_out: Vec::with_capacity(256),
+            midi_scratch: Vec::with_capacity(MIDI_SCRATCH_CAPACITY),
+            daw_midi_out: Vec::with_capacity(DAW_MIDI_OUT_CAPACITY),
         };
+        // The engine prints the details to stderr; the OLED has room for one short line.
+        if !rt.engine.startup_warnings().is_empty() {
+            rt.show_toast(if rt.engine.sample_rom_path().is_none() {
+                "NO SAMPLE ROM FOUND"
+            } else {
+                "ENGINE WARNING: LOG"
+            });
+        }
         rt.refresh_oled_and_leds();
         Ok(rt)
     }
@@ -439,22 +505,46 @@ impl Tbd16Runtime {
         }
     }
 
+    /// Installs a project snapshot after validating/sanitizing it (indices, lengths, ranges).
+    ///
+    /// Sustaining notes are released first; the restored sequencer is stopped and all transient
+    /// playback/UI state (playhead, flashes, held steps, overlays) is reset.
     pub fn restore_snapshot(&mut self, snap: Tbd16Snapshot) {
+        let mut snap = snap;
+        snap.sanitize(&self.defs);
+        self.stop_all_notes();
         self.sequencer = snap.sequencer;
+        self.sequencer.playing = false;
         self.global_fx = snap.global_fx;
         self.active_track = snap.active_track.min(NUM_TRACKS - 1);
         self.record_mode = snap.record_mode;
         self.screen = snap.screen;
+        self.overlay = Overlay::None;
+        self.held_step = None;
+        self.param_page = 0;
+        self.step_page = 0;
 
-        if !snap.active_plugin_id.is_empty() && !snap.active_plugin_id.starts_with("EXT:") {
+        if !snap.active_plugin_id.is_empty()
+            && !snap.active_plugin_id.starts_with("EXT:")
+            && self
+                .ctag_plugins
+                .iter()
+                .any(|p| p == &snap.active_plugin_id)
+        {
             let _ = self.engine.load_plugin(&snap.active_plugin_id);
             self.firmware.active_plugin_id = snap.active_plugin_id;
         }
         if self.engine.is_groovebox() {
-            sync_all_tracks_to_engine(&mut self.engine, &self.sequencer, &self.defs, &self.global_fx);
+            sync_all_tracks_to_engine(
+                &mut self.engine,
+                &self.sequencer,
+                &self.defs,
+                &self.global_fx,
+            );
         } else {
             self.ctag_active_params = self.engine.get_param_specs();
         }
+        self.state_rev = self.state_rev.wrapping_add(1);
         self.refresh_oled_and_leds();
     }
 
@@ -468,272 +558,6 @@ impl Tbd16Runtime {
         resp
     }
 
-    /// Loads ANY supported TBD-16 firmware, sample ROM, kit/preset JSON, .uf2, .bin, .dylib, or SD card folder.
-    pub fn load_firmware_file(&mut self, path: &Path) -> Result<String, String> {
-        let artifact = inspect_firmware_path(path)?;
-        match artifact {
-            LoadedArtifact::SampleRom { path, size_bytes } => {
-                self.engine.load_sample_rom(&path)?;
-                if self.engine.is_groovebox() {
-                    sync_all_tracks_to_engine(&mut self.engine, &self.sequencer, &self.defs, &self.global_fx);
-                }
-                let fname = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("sample-rom.tbd")
-                    .to_string();
-                self.firmware.sample_rom_name = fname.clone();
-                self.firmware.sample_rom_bytes = size_bytes;
-                let msg = format!("ROM: {} ({}KB)", fname, size_bytes / 1024);
-                self.show_toast(msg.clone());
-                self.refresh_oled_and_leds();
-                Ok(msg)
-            }
-            LoadedArtifact::WavSample { path } => {
-                // Dedicated user WAV slot in Bank 1 (slots 16..31 => absolute sample slot 48..63)
-                let track = self.active_track.min(14); // Tracks 0..14 support Rompler
-                let bank = 1u32;
-                let slice_in_bank = 16u32 + (track as u32);
-                let sample_slot = bank * 32 + slice_in_bank;
-                let prepared = crate::wav_loader::prepare_wav_for_rompler(&path, sample_slot)?;
-                self.engine.register_user_wav(
-                    sample_slot,
-                    &prepared.normalized_path,
-                    prepared.nsamples,
-                    prepared.data_offset,
-                    &prepared.display_name,
-                )?;
-
-                // Switch active track to Rompler ("ro") and point it to the newly loaded WAV slice
-                let tr = &mut self.sequencer.tracks[track];
-                if let Some(ro_idx) = tr.available_machines.iter().position(|m| m == "ro") {
-                    tr.machine_idx = ro_idx;
-                    if let Some(mdef) = self.defs.machine_by_id("ro") {
-                        tr.param_values = mdef.parameters.iter().map(|p| p.def).collect();
-                        if tr.param_values.len() >= 12 {
-                            tr.param_values[0] = bank as i32; // Bank
-                            tr.param_values[1] = slice_in_bank as i32; // Slice
-                            tr.param_values[2] = 0; // Start
-                            tr.param_values[3] = 127; // End
-                            tr.param_values[4] = 127; // Cutoff wide open
-                            tr.param_values[8] = 0; // Attack 0
-                            tr.param_values[9] = 127; // Decay full
-                            tr.param_values[10] = 96; // Speed +1.0x (cv 3072)
-                            tr.param_values[11] = 64; // Pitch 0 ST (cv 2048)
-                        }
-                    }
-                    let ro_vm = self.sd_library.volmult_for_machine("ro");
-                    let _ = self.engine.set_track_machine(track as u8, "ro", ro_vm);
-                    let ch_prefix = format!("ch{}_smp", track + 1);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_bank"), (bank * 32) as i32);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_slice"), (slice_in_bank * 32) as i32);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_start"), 0);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_end"), 4095);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_fc"), 4095);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_fq"), 0);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_ft"), 0);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_atk"), 0);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_dcy"), 4095);
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_speed"), 3072); // +1.0x natural forward speed
-                    let _ = self.engine.set_param(&format!("{ch_prefix}_pitch"), 2048); // 0 semitones (center)
-
-                    // Audition immediately
-                    let note = if tr.is_drum { tr.drum_note } else { 60 };
-                    self.engine.queue_midi(&[0x90 | (tr.midi_channel & 0x0F), note, 118]);
-                    tr.trigger_flash = 1.0;
-                }
-
-                let msg = format!("WAV T{}: {}", track + 1, prepared.display_name);
-                self.show_toast(msg.clone());
-                self.refresh_oled_and_leds();
-                Ok(msg)
-            }
-            LoadedArtifact::DynamicDsp { path } => {
-                let name = self.engine.load_external_module(&path)?;
-                self.firmware.name = name.clone();
-                self.firmware.version = "dylib-fw".to_string();
-                self.firmware.active_plugin_id = format!("EXT:{name}");
-                self.firmware.kind = FirmwareKind::ExternalDylib(path);
-                self.firmware.notes = "Loaded external native DSP module".to_string();
-                self.screen = Screen::FirmwareInfo;
-                let msg = format!("DYLIB FW: {name}");
-                self.show_toast(msg.clone());
-                self.refresh_oled_and_leds();
-                Ok(msg)
-            }
-            LoadedArtifact::Uf2Firmware {
-                path,
-                family,
-                blocks,
-                payload_bytes,
-                base_addr,
-                detected_plugin,
-            } => {
-                let fname = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("firmware.uf2")
-                    .to_string();
-                if let Some(ref pid) = detected_plugin {
-                    if self.ctag_plugins.iter().any(|p| p == pid) {
-                        let _ = self.engine.load_plugin(pid);
-                        self.firmware.active_plugin_id = pid.clone();
-                        if pid == "GrooveBoxRack" {
-                            sync_all_tracks_to_engine(
-                                &mut self.engine,
-                                &self.sequencer,
-                                &self.defs,
-                                &self.global_fx,
-                            );
-                        } else {
-                            self.ctag_active_params = self.engine.get_param_specs();
-                        }
-                    }
-                }
-                self.firmware.name = fname.clone();
-                self.firmware.version = family.clone();
-                self.firmware.notes = format!("{} blk, {}KB @0x{:X}", blocks, payload_bytes / 1024, base_addr);
-                self.firmware.kind = FirmwareKind::Uf2Binary {
-                    path,
-                    family,
-                    blocks,
-                    payload_bytes,
-                    base_addr,
-                };
-                self.screen = Screen::FirmwareInfo;
-                let msg = format!("UF2 LOADED: {fname}");
-                self.show_toast(msg.clone());
-                self.refresh_oled_and_leds();
-                Ok(msg)
-            }
-            LoadedArtifact::Esp32Firmware {
-                path,
-                project_name,
-                version,
-                idf_version,
-                size_bytes,
-                detected_plugin,
-            } => {
-                if let Some(ref pid) = detected_plugin {
-                    if self.ctag_plugins.iter().any(|p| p == pid) {
-                        let _ = self.engine.load_plugin(pid);
-                        self.firmware.active_plugin_id = pid.clone();
-                        if pid == "GrooveBoxRack" {
-                            sync_all_tracks_to_engine(
-                                &mut self.engine,
-                                &self.sequencer,
-                                &self.defs,
-                                &self.global_fx,
-                            );
-                        } else {
-                            self.ctag_active_params = self.engine.get_param_specs();
-                        }
-                    }
-                }
-                self.firmware.name = project_name.clone();
-                self.firmware.version = version.clone();
-                self.firmware.notes = format!("P4 {} ({}KB)", idf_version, size_bytes / 1024);
-                self.firmware.kind = FirmwareKind::Esp32Bin {
-                    path,
-                    project_name: project_name.clone(),
-                    version,
-                    idf_version,
-                    size_bytes,
-                };
-                self.screen = Screen::FirmwareInfo;
-                let msg = format!("P4 BIN: {project_name}");
-                self.show_toast(msg.clone());
-                self.refresh_oled_and_leds();
-                Ok(msg)
-            }
-            LoadedArtifact::JsonManifest { path, manifest } => {
-                let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                if let Some(rom_rel) = &manifest.sample_rom {
-                    let rom_p = base_dir.join(rom_rel);
-                    if rom_p.exists() {
-                        let _ = self.engine.load_sample_rom(&rom_p);
-                        self.firmware.sample_rom_name = rom_rel.clone();
-                    }
-                }
-                if let Some(dylib_rel) = &manifest.dylib {
-                    let dp = base_dir.join(dylib_rel);
-                    let _ = self.engine.load_external_module(&dp)?;
-                } else if let Some(pid) = &manifest.plugin_id {
-                    self.switch_ctag_plugin(pid)?;
-                }
-                if let Some(idx) = manifest.preset_index {
-                    let _ = self.engine.load_preset(idx);
-                }
-                if let Some(machines) = &manifest.track_machines {
-                    for (tr, mid) in machines {
-                        let vm = self.sd_library.volmult_for_machine(mid);
-                        let _ = self.engine.set_track_machine(*tr, mid, vm);
-                        if let Some(t) = self.sequencer.tracks.get_mut(*tr as usize) {
-                            if let Some(pos) = t.available_machines.iter().position(|m| m == mid) {
-                                t.machine_idx = pos;
-                            }
-                        }
-                    }
-                }
-                if let Some(params) = &manifest.params {
-                    let _ = self.engine.apply_params_json(&params.to_string());
-                }
-                let fw_name = manifest.name.unwrap_or_else(|| {
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("TBD-FW")
-                        .to_string()
-                });
-                self.firmware.name = fw_name.clone();
-                if let Some(v) = manifest.version {
-                    self.firmware.version = v;
-                }
-                self.firmware.kind = FirmwareKind::JsonBundle {
-                    path,
-                    bundle_type: "Manifest".to_string(),
-                };
-                let msg = format!("FW: {fw_name}");
-                self.show_toast(msg.clone());
-                self.refresh_oled_and_leds();
-                Ok(msg)
-            }
-            LoadedArtifact::JsonPreset { path, raw_json } => {
-                // Check if it's a saved Tbd16Snapshot first
-                if let Ok(snap) = serde_json::from_str::<Tbd16Snapshot>(&raw_json) {
-                    self.restore_snapshot(snap);
-                    let msg = "PROJECT LOADED".to_string();
-                    self.show_toast(msg.clone());
-                    return Ok(msg);
-                }
-                let _ = self.engine.apply_params_json(&raw_json);
-                let fname = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("preset")
-                    .to_string();
-                let msg = format!("PRESET: {fname}");
-                self.show_toast(msg.clone());
-                self.refresh_oled_and_leds();
-                Ok(msg)
-            }
-            LoadedArtifact::SdCardDir { path } => {
-                self.engine.set_sdcard_root(&path)?;
-                let synth_path = path.join("factory/synthdefinitions.json");
-                if synth_path.exists() {
-                    if let Ok(new_defs) = SynthDefinitions::load_from_file(&synth_path) {
-                        self.defs = new_defs;
-                    }
-                }
-                self.engine.refresh_sample_rom();
-                self.sd_library = SdCardLibrary::load(Some(&path), &self.defs);
-                let msg = format!("SD: {}P {}K", self.sd_library.sound_presets.len(), self.sd_library.track_kits.len());
-                self.show_toast(msg.clone());
-                self.refresh_oled_and_leds();
-                Ok(msg)
-            }
-        }
-    }
-
     pub fn switch_ctag_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
         self.engine.load_plugin(plugin_id)?;
         self.firmware.active_plugin_id = plugin_id.to_string();
@@ -741,7 +565,12 @@ impl Tbd16Runtime {
             self.firmware.name = "GrooveBoxRack".to_string();
             self.firmware.kind = FirmwareKind::BuiltInGrooveBox;
             self.ctag_patch_idx = 0;
-            sync_all_tracks_to_engine(&mut self.engine, &self.sequencer, &self.defs, &self.global_fx);
+            sync_all_tracks_to_engine(
+                &mut self.engine,
+                &self.sequencer,
+                &self.defs,
+                &self.global_fx,
+            );
             self.screen = Screen::Sound;
         } else {
             self.firmware.name = plugin_id.to_string();
@@ -758,17 +587,23 @@ impl Tbd16Runtime {
 
     /// Trigger audio DSP + sequencer for one DAW buffer.
     /// Releases all active sustaining synth notes cleanly (e.g. on DAW transport Stop).
+    ///
+    /// Note-offs for the host are appended to `daw_midi_out` at offset 0 (never cleared here).
     pub fn stop_all_notes(&mut self) {
         self.midi_scratch.clear();
         self.sequencer
             .stop_active_notes_split(&mut self.midi_scratch, &mut self.daw_midi_out);
-        if !self.midi_scratch.is_empty() {
-            self.engine.queue_midi(&self.midi_scratch);
+        for i in 0..self.midi_scratch.len() {
+            let ev = self.midi_scratch[i];
+            self.engine.queue_midi(ev.as_bytes());
         }
+        self.midi_scratch.clear();
     }
 
     /// Synchronizes all 16 tracks' effective mute state (combining Mute + Solo) into GrooveBoxRack.
     pub fn sync_track_mutes_to_engine(&mut self) {
+        // Mute/solo changes invalidate any pending negative-microtiming lookahead
+        self.sequencer.clear_early_fired(None);
         for i in 0..NUM_TRACKS {
             let eff_muted = !self.sequencer.is_track_audible(i);
             let _ = self.engine.set_track_mute(i as u8, eff_muted);
@@ -789,158 +624,7 @@ impl Tbd16Runtime {
         ));
     }
 
-    pub fn start_input_sampling(&mut self) {
-        self.input_record_buf.clear();
-        self.input_record_buf.reserve(48_000 * 4);
-        self.input_recording = true;
-        self.show_toast("REC INPUT (4S MAX)");
-    }
-
-    pub fn finish_input_sampling(&mut self) -> Result<String, String> {
-        self.input_recording = false;
-        let samples = std::mem::take(&mut self.input_record_buf);
-        if samples.len() < 256 {
-            self.show_toast("REC TOO SHORT");
-            return Err("Recorded sample too short".to_string());
-        }
-        self.user_rec_counter = self.user_rec_counter.wrapping_add(1);
-        let track = self.active_track.min(14);
-        let slot = (112u32 + (track as u32 % 16)).min(127);
-        let name = format!("REC_T{:02}_{:02}", track + 1, self.user_rec_counter);
-        let out_dir = SdCardLibrary::user_storage_root().join("samples");
-        let prepared = crate::wav_loader::prepare_recorded_audio_for_rompler(
-            &samples,
-            self.input_record_sr.round().max(8000.0) as u32,
-            slot,
-            &name,
-            Some(&out_dir),
-        )?;
-        self.engine.register_user_wav(
-            slot,
-            &prepared.normalized_path,
-            prepared.nsamples,
-            prepared.data_offset,
-            &prepared.display_name,
-        )?;
-        let bank = slot / 32;
-        let slice_in_bank = slot % 32;
-        if let Some(tr) = self.sequencer.tracks.get_mut(track) {
-            if let Some(pos) = tr.available_machines.iter().position(|m| m == "ro") {
-                tr.machine_idx = pos;
-            }
-            if let Some(mdef) = self.defs.machine_by_id("ro") {
-                tr.param_values = mdef.parameters.iter().map(|p| p.def).collect();
-                if tr.param_values.len() >= 12 {
-                    tr.param_values[0] = bank as i32;
-                    tr.param_values[1] = slice_in_bank as i32;
-                    tr.param_values[2] = 0;
-                    tr.param_values[3] = 127;
-                    tr.param_values[4] = 127;
-                    tr.param_values[8] = 0;
-                    tr.param_values[9] = 127;
-                    tr.param_values[10] = 96;
-                    tr.param_values[11] = 64;
-                }
-            }
-            let ro_vm = self.sd_library.volmult_for_machine("ro");
-            let _ = self.engine.set_track_machine(track as u8, "ro", ro_vm);
-            let ch_prefix = format!("ch{}_smp", track + 1);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_bank"), (bank * 32) as i32);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_slice"), (slice_in_bank * 32) as i32);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_start"), 0);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_end"), 4095);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_fc"), 4095);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_fq"), 0);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_atk"), 0);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_dcy"), 4095);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_speed"), 3072);
-            let _ = self.engine.set_param(&format!("{ch_prefix}_pitch"), 2048);
-            let note = if tr.is_drum { tr.drum_note } else { 60 };
-            self.engine.queue_midi(&[0x90 | (tr.midi_channel & 0x0F), note, 118]);
-            tr.trigger_flash = 1.0;
-        }
-        // Add to live sample browser list too
-        self.sd_library.samples.push(crate::sdcard_library::SdSampleEntry {
-            category: "USER".to_string(),
-            name: prepared.display_name.clone(),
-            path: prepared.normalized_path.clone(),
-        });
-        let msg = format!("SAMPLED T{}: {}", track + 1, prepared.display_name);
-        self.show_toast(msg.clone());
-        Ok(msg)
-    }
-
-    pub fn save_active_track_preset(&mut self) -> Result<String, String> {
-        let tr = &self.sequencer.tracks[self.active_track];
-        let mid = tr.active_machine_id().to_string();
-        let mname = self
-            .defs
-            .machine_by_id(&mid)
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| mid.clone());
-        let count = self
-            .sd_library
-            .sound_presets
-            .iter()
-            .filter(|p| p.id.starts_with(&format!("usr-{mid}-")))
-            .count()
-            + 1;
-        let id = format!("usr-{mid}-{count:02}");
-        let name = format!("User {mname} {count:02}");
-        let vals = tr.param_values.clone();
-        self.sd_library
-            .save_user_sound_preset(&id, &name, &mid, &mname, &vals)?;
-        let msg = format!("SAVED: {}", name.to_uppercase());
-        self.show_toast(msg.clone());
-        Ok(msg)
-    }
-
-    pub fn save_current_track_kit(&mut self) -> Result<String, String> {
-        let count = self
-            .sd_library
-            .track_kits
-            .iter()
-            .filter(|k| k.id.starts_with("usr-kit-"))
-            .count()
-            + 1;
-        let kit_id = format!("usr-kit-{count:02}");
-        let kit_name = format!("User Kit {count:02}");
-        let mut specs = Vec::new();
-        for ti in 0..15 {
-            let tr = &self.sequencer.tracks[ti];
-            let mid = tr.active_machine_id().to_string();
-            let pid = format!("{kit_id}-t{:02}", ti + 1);
-            let pname = format!("K{count:02} T{:02} {}", ti + 1, mid.to_uppercase());
-            let _ = self.sd_library.save_user_sound_preset(
-                &pid,
-                &pname,
-                &mid,
-                "UserKit",
-                &tr.param_values,
-            );
-            let (sb, ss) = if mid == "ro" && tr.param_values.len() >= 2 {
-                (Some(tr.param_values[0].max(0) as u32), Some(tr.param_values[1].max(0) as u32))
-            } else {
-                (None, None)
-            };
-            specs.push(crate::sdcard_library::TrackKitTrackSpec {
-                index: ti,
-                preset_id: pid,
-                machine_id: Some(mid),
-                sample_bank: sb,
-                sample_slice: ss,
-            });
-        }
-        let sample_kit_idx = if self.firmware.sample_rom_name.contains("A4 Dub") { 1 } else { 0 };
-        self.sd_library
-            .save_user_track_kit(&kit_id, &kit_name, sample_kit_idx, &specs)?;
-        self.active_kit_name = kit_name.clone();
-        let msg = format!("SAVED KIT: {}", kit_name.to_uppercase());
-        self.show_toast(msg.clone());
-        Ok(msg)
-    }
-
-    /// Processes a stereo audio buffer at `sample_rate` with incoming MIDI bytes.
+    /// Processes a stereo audio buffer at `sample_rate` with incoming timed MIDI.
     /// When `accept_audio_input` is false (instrument mode), incoming buffer contents are ignored
     /// and zeroed before feeding the DSP so host buffer garbage or CV/clock buses never leak in.
     pub fn process_audio(
@@ -948,7 +632,7 @@ impl Tbd16Runtime {
         left: &mut [f32],
         right: &mut [f32],
         sample_rate: f32,
-        incoming_midi: &[u8],
+        midi_in: &[TimedMidi],
         host_bpm: Option<f32>,
         accept_audio_input: bool,
     ) {
@@ -956,142 +640,94 @@ impl Tbd16Runtime {
             left,
             right,
             sample_rate,
-            incoming_midi,
+            midi_in,
             host_bpm,
             None,
             accept_audio_input,
         );
     }
 
-    /// Processes a stereo audio buffer with optional DAW transport quarter-note beat phase-lock.
+    /// Processes one host block with optional DAW transport quarter-note beat phase-lock.
+    ///
+    /// `midi_in` events carry sample offsets inside this block. The block is rendered in
+    /// sub-slices split at every incoming-event and sequencer-event offset, queueing each event
+    /// into the engine right before the sample it belongs to (sample-accurate up to the engine's
+    /// 32-frame native block). Sequencer MIDI for the host is appended to `daw_midi_out` with
+    /// offsets; this function never clears it and performs no disk I/O or allocation in normal use.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the host process callback inputs"
+    )]
     pub fn process_audio_synced(
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
         sample_rate: f32,
-        incoming_midi: &[u8],
+        midi_in: &[TimedMidi],
         host_bpm: Option<f32>,
         host_pos_beats: Option<f64>,
         accept_audio_input: bool,
     ) {
+        let n = left.len().min(right.len());
+        let left = &mut left[..n];
+        let right = &mut right[..n];
+        let sample_rate = if sample_rate.is_finite() && sample_rate >= 1.0 {
+            sample_rate
+        } else {
+            44_100.0
+        };
+        self.last_sample_rate = sample_rate;
+
         // Capture live Track 16 / host audio input when input sampling is armed (even if Track 16 is muted!)
         if self.input_recording {
-            self.input_record_sr = sample_rate;
-            let max_frames = (sample_rate.max(8000.0) * 4.0) as usize;
-            for (&l, &r) in left.iter().zip(right.iter()) {
-                if self.input_record_buf.len() < max_frames {
-                    self.input_record_buf.push(0.5 * (l + r));
-                }
-            }
-            if self.input_record_buf.len() >= max_frames {
-                let _ = self.finish_input_sampling();
-            }
+            self.capture_input_block(left, right, sample_rate);
         }
         if !accept_audio_input {
             left.fill(0.0);
             right.fill(0.0);
         }
         self.engine.set_sample_rate(sample_rate);
-        if let Some(bpm) = host_bpm {
-            if bpm >= 30.0 && bpm <= 300.0 && (bpm - self.sequencer.bpm).abs() > 0.01 {
+        if let Some(bpm) = host_bpm.filter(|b| b.is_finite() && *b > 0.0) {
+            // Out-of-range host tempi are clamped (not ignored) so the clock never drifts silently
+            let bpm = bpm.clamp(30.0, 300.0);
+            if (bpm - self.sequencer.bpm).abs() > 0.01 {
                 self.sequencer.bpm = bpm;
                 self.state_rev = self.state_rev.wrapping_add(1);
             }
         }
 
-        // Tick toast timer
-        let dt = left.len() as f32 / sample_rate.max(1.0);
+        // Tick toast timer (the String is kept so nothing is freed on the audio thread)
+        let dt = n as f32 / sample_rate;
         if let Some((_, rem)) = &mut self.toast {
-            *rem -= dt;
-            if *rem <= 0.0 {
-                self.toast = None;
-            }
+            *rem = (*rem - dt).max(0.0);
+        }
+
+        // If the host stopped draining DAW MIDI out, drop the oldest events instead of growing
+        if self.daw_midi_out.len() > DAW_MIDI_OUT_SOFT_LIMIT {
+            let excess = self.daw_midi_out.len() - DAW_MIDI_OUT_SOFT_LIMIT;
+            self.daw_midi_out.drain(..excess);
         }
 
         self.midi_scratch.clear();
-        self.daw_midi_out.clear();
-        if !incoming_midi.is_empty() {
-            self.midi_scratch.extend_from_slice(incoming_midi);
-            // Process incoming DAW MIDI NoteOn/NoteOff (for Live Recording & Live Arp chords)
-            // and incoming MIDI CCs (for SHIFT + Knob Click MIDI CC Map routing).
-            let mut i = 0;
-            while i + 2 < incoming_midi.len() {
-                let status = incoming_midi[i];
-                let kind = status & 0xF0;
-                if kind == 0x90 || kind == 0x80 {
-                    let note = incoming_midi[i + 1] & 0x7F;
-                    let vel = incoming_midi[i + 2] & 0x7F;
-                    let is_on = kind == 0x90 && vel > 0;
-                    let tr = &mut self.sequencer.tracks[self.active_track];
-                    if tr.mode == crate::sequencer::TrackPlayMode::Arp && !tr.is_drum {
-                        if is_on {
-                            if !tr.held_arp_notes.contains(&note) {
-                                tr.held_arp_notes.push(note);
-                            }
-                        } else {
-                            tr.held_arp_notes.retain(|&n| n != note);
-                        }
-                    }
-                    if is_on {
-                        tr.trigger_flash = 1.0;
-                        if self.record_mode == RecordMode::Live && self.sequencer.playing {
-                            let cur = tr.current_step;
-                            let is_drum = tr.is_drum;
-                            let pat = tr.active_pattern_data_mut();
-                            if cur < pat.steps.len() {
-                                pat.steps[cur].active = true;
-                                if !is_drum {
-                                    pat.steps[cur].note = note;
-                                }
-                                pat.steps[cur].velocity = vel.max(1);
-                                self.state_rev = self.state_rev.wrapping_add(1);
-                            }
-                        }
-                    }
-                    i += 3;
-                } else if kind == 0xB0 {
-                    let cc_in = incoming_midi[i + 1];
-                    let val7 = incoming_midi[i + 2].min(127);
-                    for tr in &mut self.sequencer.tracks {
-                        if tr.midi_cc_map.is_empty() {
-                            continue;
-                        }
-                        let mid = tr.active_machine_id().to_string();
-                        if let Some(mdef) = self.defs.machine_by_id(&mid) {
-                            let ch = tr.midi_channel & 0x0F;
-                            let base_cc = tr.base_cc;
-                            for (&pidx, &mapped_cc) in &tr.midi_cc_map {
-                                if mapped_cc == cc_in {
-                                    if let Some(pdef) = mdef.parameters.get(pidx) {
-                                        let max_v = pdef.max_value();
-                                        let scaled = ((val7 as i32) * max_v) / 127;
-                                        if tr.param_values.len() <= pidx {
-                                            tr.param_values.resize(pidx + 1, pdef.def);
-                                        }
-                                        tr.param_values[pidx] = scaled;
-                                        let dst_cc = base_cc.saturating_add(pdef.ctrl);
-                                        self.midi_scratch.extend_from_slice(&[0xB0 | ch, dst_cc, val7]);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            }
+        let max_offset = n.saturating_sub(1) as u32;
+        for ev in midi_in {
+            self.handle_incoming_midi(TimedMidi::new(ev.offset.min(max_offset), ev.bytes));
         }
 
-        let erase_track = if self.func5_held && self.screen == Screen::Sound && !self.shift_held && !self.hyper_held {
+        let erase_track = if self.func5_held
+            && self.screen == Screen::Sound
+            && !self.shift_held
+            && !self.hyper_held
+        {
             Some(self.active_track)
         } else {
             None
         };
-        let erase_all = self.func5_held && self.screen == Screen::Sound && (self.shift_held || self.hyper_held);
+        let erase_all =
+            self.func5_held && self.screen == Screen::Sound && (self.shift_held || self.hyper_held);
 
         self.sequencer.advance_with_host_and_daw_out(
-            left.len(),
+            n,
             sample_rate,
             &self.defs,
             erase_track,
@@ -1100,19 +736,41 @@ impl Tbd16Runtime {
             &mut self.midi_scratch,
             &mut self.daw_midi_out,
         );
+        sort_timed_midi(&mut self.midi_scratch);
 
-        if !self.midi_scratch.is_empty() {
-            self.engine.queue_midi(&self.midi_scratch);
+        // Render sub-slices split at event offsets, queueing each event just before its sample
+        let bpm = self.sequencer.bpm;
+        let quantum = self.sequencer.time_sig_top;
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        loop {
+            while i < self.midi_scratch.len() && (self.midi_scratch[i].offset as usize) <= pos {
+                let ev = self.midi_scratch[i];
+                self.engine.queue_midi(ev.as_bytes());
+                i += 1;
+            }
+            if pos >= n {
+                break;
+            }
+            let next = self
+                .midi_scratch
+                .get(i)
+                .map_or(n, |ev| (ev.offset as usize).clamp(pos + 1, n));
+            self.engine.process_stereo(
+                &mut left[pos..next],
+                &mut right[pos..next],
+                &[0.0; 4],
+                &[0; 2],
+                bpm,
+                quantum,
+            );
+            pos = next;
         }
-
-        self.engine.process_stereo(
-            left,
-            right,
-            &[0.0; 4],
-            &[0; 2],
-            self.sequencer.bpm,
-            self.sequencer.time_sig_top,
-        );
+        while i < self.midi_scratch.len() {
+            let ev = self.midi_scratch[i];
+            self.engine.queue_midi(ev.as_bytes());
+            i += 1;
+        }
 
         if self.global_fx.master_muted {
             left.fill(0.0);
@@ -1144,6 +802,112 @@ impl Tbd16Runtime {
         }
         self.peak_l = pl.max(self.peak_l * 0.92);
         self.peak_r = pr.max(self.peak_r * 0.92);
+    }
+
+    /// Appends input audio to the record buffer without ever growing it; when the 4 s limit (or
+    /// the reserved capacity) is reached, recording stops and the buffer is stashed for
+    /// [`Tbd16Runtime::take_pending_recording`]. No I/O, no allocation.
+    fn capture_input_block(&mut self, left: &[f32], right: &[f32], sample_rate: f32) {
+        self.input_record_sr = sample_rate;
+        let max_frames =
+            ((sample_rate.max(8000.0) * 4.0) as usize).min(self.input_record_buf.capacity());
+        for (&l, &r) in left.iter().zip(right.iter()) {
+            if self.input_record_buf.len() >= max_frames {
+                break;
+            }
+            self.input_record_buf.push(0.5 * (l + r));
+        }
+        if self.input_record_buf.len() >= max_frames {
+            self.input_recording = false;
+            if self.pending_recording.is_none() {
+                self.pending_recording = Some(RecordedInput {
+                    samples: std::mem::take(&mut self.input_record_buf),
+                    sample_rate,
+                    track: self.input_record_track,
+                });
+            }
+        }
+    }
+
+    /// Handles one incoming host MIDI event: forwards it to the engine at its offset, updates
+    /// held arp notes / live recording, and translates mapped CCs to machine parameter CCs.
+    fn handle_incoming_midi(&mut self, ev: TimedMidi) {
+        let push = |v: &mut Vec<TimedMidi>, e: TimedMidi| {
+            if v.len() < v.capacity() {
+                v.push(e);
+            }
+        };
+        if ev.msg_len() == 0 {
+            return;
+        }
+        push(&mut self.midi_scratch, ev);
+        let kind = ev.bytes[0] & 0xF0;
+        if kind == 0x90 || kind == 0x80 {
+            let note = ev.bytes[1] & 0x7F;
+            let vel = ev.bytes[2] & 0x7F;
+            let is_on = kind == 0x90 && vel > 0;
+            let Some(tr) = self.sequencer.tracks.get_mut(self.active_track) else {
+                return;
+            };
+            if tr.mode == crate::sequencer::TrackPlayMode::Arp && !tr.is_drum {
+                if is_on {
+                    if !tr.held_arp_notes.contains(&note)
+                        && tr.held_arp_notes.len() < tr.held_arp_notes.capacity()
+                    {
+                        tr.held_arp_notes.push(note);
+                    }
+                } else {
+                    tr.held_arp_notes.retain(|&n| n != note);
+                }
+            }
+            if is_on {
+                tr.trigger_flash = 1.0;
+                if self.record_mode == RecordMode::Live && self.sequencer.playing {
+                    let cur = tr.current_step;
+                    let is_drum = tr.is_drum;
+                    let pat = tr.active_pattern_data_mut();
+                    if let Some(st) = pat.steps.get_mut(cur) {
+                        st.active = true;
+                        if !is_drum {
+                            st.note = note;
+                        }
+                        st.velocity = vel.max(1);
+                        self.state_rev = self.state_rev.wrapping_add(1);
+                    }
+                }
+            }
+        } else if kind == 0xB0 {
+            let cc_in = ev.bytes[1] & 0x7F;
+            let val7 = ev.bytes[2].min(127);
+            for tr in &mut self.sequencer.tracks {
+                if tr.midi_cc_map.is_empty() {
+                    continue;
+                }
+                let Some(mdef) = self.defs.machine_by_id(tr.active_machine_id()) else {
+                    continue;
+                };
+                let ch = tr.midi_channel & 0x0F;
+                let base_cc = tr.base_cc;
+                for (&pidx, &mapped_cc) in &tr.midi_cc_map {
+                    if mapped_cc != cc_in {
+                        continue;
+                    }
+                    if let Some(pdef) = mdef.parameters.get(pidx) {
+                        let max_v = pdef.max_value();
+                        let scaled = ((val7 as i32) * max_v) / 127;
+                        if tr.param_values.len() <= pidx {
+                            tr.param_values.resize(pidx + 1, pdef.def);
+                        }
+                        tr.param_values[pidx] = scaled;
+                        let dst_cc = param_cc(base_cc, pdef.ctrl);
+                        push(
+                            &mut self.midi_scratch,
+                            TimedMidi::new(ev.offset, [0xB0 | ch, dst_cc, val7]),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     pub fn press_button(&mut self, btn: ButtonId) -> UiAction {
@@ -1205,6 +969,7 @@ impl Tbd16Runtime {
                         self.sequencer.tracks[self.active_track].active_pattern = pat;
                         self.show_toast(format!("T{} -> P{}", self.active_track + 1, pat + 1));
                     }
+                    self.sequencer.clear_early_fired(None);
                 } else if self.screen == Screen::ProjectMenu {
                     action = self.activate_project_menu_item();
                 } else if self.screen == Screen::SoundPresetBrowser {
@@ -1275,7 +1040,12 @@ impl Tbd16Runtime {
                     self.screen = Screen::Fx1;
                 } else {
                     self.screen = match self.screen {
-                        Screen::GlobalSound | Screen::Mixer | Screen::Tempo | Screen::Fx1 | Screen::Fx2 | Screen::Master => {
+                        Screen::GlobalSound
+                        | Screen::Mixer
+                        | Screen::Tempo
+                        | Screen::Fx1
+                        | Screen::Fx2
+                        | Screen::Master => {
                             if self.engine.is_groovebox() {
                                 Screen::Sound
                             } else {
@@ -1297,7 +1067,7 @@ impl Tbd16Runtime {
             ButtonId::Rec => {
                 if self.hyper_held {
                     if self.input_recording {
-                        let _ = self.finish_input_sampling();
+                        self.stop_input_sampling();
                     } else {
                         self.start_input_sampling();
                     }
@@ -1383,7 +1153,7 @@ impl Tbd16Runtime {
             }
             4 => {
                 if self.input_recording {
-                    let _ = self.finish_input_sampling();
+                    self.stop_input_sampling();
                 } else {
                     self.start_input_sampling();
                 }
@@ -1391,12 +1161,12 @@ impl Tbd16Runtime {
                 UiAction::None
             }
             5 => {
-                let _ = self.save_active_track_preset();
+                self.request_io(IoRequest::SaveTrackPreset);
                 self.screen = Screen::Sound;
                 UiAction::None
             }
             6 => {
-                let _ = self.save_current_track_kit();
+                self.request_io(IoRequest::SaveTrackKit);
                 self.screen = Screen::Sound;
                 UiAction::None
             }
@@ -1414,9 +1184,17 @@ impl Tbd16Runtime {
             10 => UiAction::OpenSampleRomFilePicker,
             11 => {
                 // Toggle between factory sample kits (0: Default, 1: A4 Dub)
-                let next_kit = if self.firmware.sample_rom_name.contains("A4 Dub") { 0 } else { 1 };
+                let next_kit = if self.firmware.sample_rom_name.contains("A4 Dub") {
+                    0
+                } else {
+                    1
+                };
                 if self.engine.set_active_sample_kit(next_kit).is_ok() {
-                    let label = if next_kit == 0 { "Kit: Default" } else { "Kit: A4 Dub" };
+                    let label = if next_kit == 0 {
+                        "Kit: Default"
+                    } else {
+                        "Kit: A4 Dub"
+                    };
                     self.firmware.sample_rom_name = label.to_string();
                     self.show_toast(label.to_uppercase());
                 }
@@ -1474,7 +1252,14 @@ impl Tbd16Runtime {
             return;
         }
         let tr = &mut self.sequencer.tracks[track_idx];
-        if let Some(pos) = tr.available_machines.iter().position(|m| m == &preset.machine_id) {
+        if let Some(pos) = tr
+            .available_machines
+            .iter()
+            .position(|m| m == &preset.machine_id)
+        {
+            if pos != tr.machine_idx {
+                tr.clear_param_locks_and_automation();
+            }
             tr.machine_idx = pos;
         }
         tr.param_values = preset.param_values.clone();
@@ -1491,12 +1276,12 @@ impl Tbd16Runtime {
         if preset.machine_id == "ro" {
             if let Some(bank) = preset.sample_bank {
                 if !tr.param_values.is_empty() {
-                    tr.param_values[0] = bank as i32;
+                    tr.param_values[0] = bank.min(127) as i32;
                 }
             }
             if let Some(slice) = preset.sample_slice {
                 if tr.param_values.len() >= 2 {
-                    tr.param_values[1] = slice as i32;
+                    tr.param_values[1] = slice.min(127) as i32;
                 }
             }
             if tr.param_values.len() > 10 && tr.param_values[10] == 64 {
@@ -1509,7 +1294,7 @@ impl Tbd16Runtime {
         if let Some(mdef) = self.defs.machine_by_id(&preset.machine_id) {
             for (pidx, pdef) in mdef.parameters.iter().enumerate() {
                 if let Some(&val) = tr.param_values.get(pidx) {
-                    let cc = base_cc.saturating_add(pdef.ctrl);
+                    let cc = param_cc(base_cc, pdef.ctrl);
                     let cc_val = pdef.to_midi_cc7(val);
                     self.engine.queue_midi(&[0xB0 | ch, cc, cc_val]);
                 }
@@ -1518,10 +1303,14 @@ impl Tbd16Runtime {
         if preset.machine_id == "ro" {
             let ch_prefix = format!("ch{}_smp", track_idx + 1);
             if let Some(bank) = preset.sample_bank {
-                let _ = self.engine.set_param(&format!("{ch_prefix}_bank"), (bank * 32) as i32);
+                let _ = self
+                    .engine
+                    .set_param(&format!("{ch_prefix}_bank"), sample_index_param(bank));
             }
             if let Some(slice) = preset.sample_slice {
-                let _ = self.engine.set_param(&format!("{ch_prefix}_slice"), (slice * 32) as i32);
+                let _ = self
+                    .engine
+                    .set_param(&format!("{ch_prefix}_slice"), sample_index_param(slice));
             }
             let _ = self.engine.set_param(&format!("{ch_prefix}_speed"), 3072);
             let _ = self.engine.set_param(&format!("{ch_prefix}_pitch"), 2048);
@@ -1529,7 +1318,9 @@ impl Tbd16Runtime {
     }
 
     pub fn apply_selected_sound_preset(&mut self, audition: bool) {
-        let machines = self.sequencer.tracks[self.active_track].available_machines.clone();
+        let machines = self.sequencer.tracks[self.active_track]
+            .available_machines
+            .clone();
         let presets: Vec<SoundPresetEntry> = self
             .sd_library
             .presets_for_machines(&machines)
@@ -1548,10 +1339,19 @@ impl Tbd16Runtime {
     }
 
     pub fn apply_selected_track_kit(&mut self) {
-        let Some(kit) = self.sd_library.track_kits.get(self.track_kit_cursor).cloned() else {
+        let Some(kit) = self
+            .sd_library
+            .track_kits
+            .get(self.track_kit_cursor)
+            .cloned()
+        else {
             return;
         };
-        if self.engine.set_active_sample_kit(kit.sample_kit_index).is_ok() {
+        if self
+            .engine
+            .set_active_sample_kit(kit.sample_kit_index)
+            .is_ok()
+        {
             self.firmware.sample_rom_name = if kit.sample_kit_index == 1 {
                 "Kit: A4 Dub".to_string()
             } else {
@@ -1569,25 +1369,25 @@ impl Tbd16Runtime {
                 if let Some(b) = spec.sample_bank {
                     preset.sample_bank = Some(b);
                     if preset.machine_id == "ro" && !preset.param_values.is_empty() {
-                        preset.param_values[0] = b as i32;
+                        preset.param_values[0] = b.min(127) as i32;
                     }
                 }
                 if let Some(s) = spec.sample_slice {
                     preset.sample_slice = Some(s);
                     if preset.machine_id == "ro" && preset.param_values.len() >= 2 {
-                        preset.param_values[1] = s as i32;
+                        preset.param_values[1] = s.min(127) as i32;
                     }
                 }
                 self.apply_preset_to_track(spec.index, &preset);
             } else if let Some(ref mid) = spec.machine_id {
                 let vm = self.sd_library.volmult_for_machine(mid);
                 let _ = self.engine.set_track_machine(spec.index as u8, mid, vm);
-                if let Some(pos) = self.sequencer.tracks[spec.index]
-                    .available_machines
-                    .iter()
-                    .position(|m| m == mid)
-                {
-                    self.sequencer.tracks[spec.index].machine_idx = pos;
+                let tr = &mut self.sequencer.tracks[spec.index];
+                if let Some(pos) = tr.available_machines.iter().position(|m| m == mid) {
+                    if pos != tr.machine_idx {
+                        tr.clear_param_locks_and_automation();
+                    }
+                    tr.machine_idx = pos;
                 }
             }
         }
@@ -1596,14 +1396,16 @@ impl Tbd16Runtime {
         self.audition_active_track();
     }
 
+    /// Requests loading the selected SD-card sample onto the active track. The WAV decode and
+    /// cache write happen outside the lock: the request is queued for
+    /// [`Tbd16Runtime::take_io_requests`].
     pub fn apply_selected_sd_sample(&mut self) {
-        let Some(sample) = self.sd_library.samples.get(self.sd_sample_cursor).cloned() else {
+        let Some(sample) = self.sd_library.samples.get(self.sd_sample_cursor) else {
             return;
         };
-        if let Err(err) = self.load_firmware_file(&sample.path) {
-            let short: String = err.chars().take(15).collect();
-            self.show_toast(format!("ERR: {short}"));
-        }
+        let path = sample.path.clone();
+        self.request_io(IoRequest::Load(path));
+        self.show_toast("LOADING SAMPLE...");
     }
 
     pub fn cycle_ctag_plugin_patch(&mut self, dir: i32) {
@@ -1637,7 +1439,10 @@ impl Tbd16Runtime {
             }
             return;
         }
-        if matches!(self.overlay, Overlay::ParamEditor { .. } | Overlay::MidiCcMap { .. }) {
+        if matches!(
+            self.overlay,
+            Overlay::ParamEditor { .. } | Overlay::MidiCcMap { .. }
+        ) {
             self.overlay = Overlay::None;
             return;
         }
@@ -1670,7 +1475,11 @@ impl Tbd16Runtime {
         }
         if self.shift_held && dx != 0 {
             self.step_page = (self.step_page as i32 + dx).rem_euclid(4) as usize;
-            self.show_toast(format!("STEPS {}-{}", self.step_page * 16 + 1, self.step_page * 16 + 16));
+            self.show_toast(format!(
+                "STEPS {}-{}",
+                self.step_page * 16 + 1,
+                self.step_page * 16 + 16
+            ));
             return;
         }
 
@@ -1684,7 +1493,9 @@ impl Tbd16Runtime {
             Screen::SoundPresetBrowser => {
                 let n = self
                     .sd_library
-                    .presets_for_machines(&self.sequencer.tracks[self.active_track].available_machines)
+                    .presets_for_machines(
+                        &self.sequencer.tracks[self.active_track].available_machines,
+                    )
                     .len();
                 if dy != 0 && n > 0 {
                     self.sound_preset_cursor =
@@ -1706,7 +1517,13 @@ impl Tbd16Runtime {
             Screen::SdSampleBrowser => {
                 let n = self.sd_library.samples.len();
                 if n > 0 {
-                    let delta = if dy != 0 { dy } else if dx != 0 { dx * 12 } else { 0 };
+                    let delta = if dy != 0 {
+                        dy
+                    } else if dx != 0 {
+                        dx * 12
+                    } else {
+                        0
+                    };
                     if delta != 0 {
                         self.sd_sample_cursor =
                             (self.sd_sample_cursor as i32 + delta).rem_euclid(n as i32) as usize;
@@ -1716,13 +1533,15 @@ impl Tbd16Runtime {
             Screen::CtagPluginBrowser => {
                 if dy != 0 && !self.ctag_plugins.is_empty() {
                     let n = self.ctag_plugins.len() as i32;
-                    self.ctag_plugin_cursor = (self.ctag_plugin_cursor as i32 + dy).rem_euclid(n) as usize;
+                    self.ctag_plugin_cursor =
+                        (self.ctag_plugin_cursor as i32 + dy).rem_euclid(n) as usize;
                 }
             }
             Screen::CtagPluginControl => {
                 if dy != 0 {
-                    let pages = (self.ctag_active_params.len().max(1) + 3) / 4;
-                    self.ctag_param_page = (self.ctag_param_page as i32 + dy).rem_euclid(pages as i32) as usize;
+                    let pages = self.ctag_active_params.len().max(1).div_ceil(4);
+                    self.ctag_param_page =
+                        (self.ctag_param_page as i32 + dy).rem_euclid(pages as i32) as usize;
                 } else if dx != 0 {
                     // Left/Right cycles factory SD card patches for the active CTAG plugin!
                     self.cycle_ctag_plugin_patch(dx);
@@ -1737,7 +1556,8 @@ impl Tbd16Runtime {
             }
             Screen::Mixer => {
                 if dy != 0 {
-                    self.mixer_param_row = (self.mixer_param_row as i32 + dy).rem_euclid(5) as usize;
+                    self.mixer_param_row =
+                        (self.mixer_param_row as i32 + dy).rem_euclid(5) as usize;
                 }
                 if dx > 0 {
                     if self.mixer_group_page < 3 {
@@ -1813,10 +1633,12 @@ impl Tbd16Runtime {
                 }
                 if dy != 0 && self.screen == Screen::Sound {
                     let count = self.active_track_param_count();
-                    let pages = ((count.max(1) + 3) / 4).max(1);
-                    self.param_page = (self.param_page as i32 + dy).rem_euclid(pages as i32) as usize;
+                    let pages = count.max(1).div_ceil(4);
+                    self.param_page =
+                        (self.param_page as i32 + dy).rem_euclid(pages as i32) as usize;
                 } else if dy != 0 && self.screen == Screen::TrackParams {
-                    self.track_params_page = (self.track_params_page as i32 + dy).rem_euclid(2) as usize;
+                    self.track_params_page =
+                        (self.track_params_page as i32 + dy).rem_euclid(2) as usize;
                 }
             }
             Screen::BootSplash => {
@@ -1954,7 +1776,8 @@ impl Tbd16Runtime {
                     self.active_track = drum_track;
                     self.param_page = 0;
                     let dt = &mut self.sequencer.tracks[drum_track];
-                    self.engine.queue_midi(&[0x90 | (dt.midi_channel & 0x0F), dt.drum_note, 118]);
+                    self.engine
+                        .queue_midi(&[0x90 | (dt.midi_channel & 0x0F), dt.drum_note, 118]);
                     dt.trigger_flash = 1.0;
                     if self.record_mode == RecordMode::Live && self.sequencer.playing {
                         let cur = dt.current_step;
@@ -1964,7 +1787,8 @@ impl Tbd16Runtime {
                     self.active_track = s;
                     self.param_page = 0;
                     let dt = &mut self.sequencer.tracks[s];
-                    self.engine.queue_midi(&[0x90 | (dt.midi_channel & 0x0F), dt.drum_note, 110]);
+                    self.engine
+                        .queue_midi(&[0x90 | (dt.midi_channel & 0x0F), dt.drum_note, 110]);
                     dt.trigger_flash = 1.0;
                 }
             } else if s == 0 {
@@ -1979,7 +1803,8 @@ impl Tbd16Runtime {
                 {
                     tr.held_arp_notes.push(note);
                 }
-                self.engine.queue_midi(&[0x90 | (tr.midi_channel & 0x0F), note, 112]);
+                self.engine
+                    .queue_midi(&[0x90 | (tr.midi_channel & 0x0F), note, 112]);
                 tr.trigger_flash = 1.0;
                 if self.record_mode == RecordMode::Live && self.sequencer.playing {
                     let cur = tr.current_step;
@@ -1993,6 +1818,8 @@ impl Tbd16Runtime {
     }
 
     pub fn turn_encoder(&mut self, enc: EncoderId, raw_delta: i32) {
+        // Bound the delta so acceleration (`delta * |delta|`) can never overflow
+        let raw_delta = raw_delta.clamp(-64, 64);
         if raw_delta == 0 {
             return;
         }
@@ -2026,14 +1853,23 @@ impl Tbd16Runtime {
                                 st.note = (st.note as i32 + raw_delta.signum()).clamp(0, 127) as u8;
                             }
                             1 => {
-                                let d = if self.hyper_held { raw_delta.signum() } else { step * 2 };
+                                let d = if self.hyper_held {
+                                    raw_delta.signum()
+                                } else {
+                                    step * 2
+                                };
                                 st.velocity = (st.velocity as i32 + d).clamp(1, 127) as u8;
                             }
                             2 => {
-                                st.gate_steps = (st.gate_steps as i32 + raw_delta.signum()).clamp(1, 16) as u8;
+                                st.gate_steps =
+                                    (st.gate_steps as i32 + raw_delta.signum()).clamp(1, 16) as u8;
                             }
                             3 => {
-                                let d = if self.hyper_held { raw_delta.signum() } else { raw_delta.signum() * 5 };
+                                let d = if self.hyper_held {
+                                    raw_delta.signum()
+                                } else {
+                                    raw_delta.signum() * 5
+                                };
                                 st.probability = (st.probability as i32 + d).clamp(0, 100) as u8;
                             }
                             _ => {}
@@ -2041,10 +1877,15 @@ impl Tbd16Runtime {
                     } else {
                         match col {
                             0 => {
-                                st.ratchets = (st.ratchets as i32 + raw_delta.signum()).clamp(1, 8) as u8;
+                                st.ratchets =
+                                    (st.ratchets as i32 + raw_delta.signum()).clamp(1, 8) as u8;
                             }
                             1 => {
-                                let d = if self.hyper_held { raw_delta.signum() } else { raw_delta.signum() * 5 };
+                                let d = if self.hyper_held {
+                                    raw_delta.signum()
+                                } else {
+                                    raw_delta.signum() * 5
+                                };
                                 st.micro_timing = (st.micro_timing as i32 + d).clamp(-50, 50) as i8;
                             }
                             3 => {
@@ -2059,13 +1900,21 @@ impl Tbd16Runtime {
             }
             Overlay::ParamEditor { param_idx, .. } => {
                 let tr = &mut self.sequencer.tracks[self.active_track];
-                let entry = tr.param_auto.entry(param_idx).or_insert_with(ParamAutomation::default);
+                let entry = tr.param_auto.entry(param_idx).or_default();
                 match col {
                     0 => {
-                        entry.mode = if raw_delta > 0 { entry.mode.next() } else { entry.mode.prev() };
+                        entry.mode = if raw_delta > 0 {
+                            entry.mode.next()
+                        } else {
+                            entry.mode.prev()
+                        };
                     }
                     1 => {
-                        let d = if self.hyper_held { raw_delta.signum() } else { step * 2 };
+                        let d = if self.hyper_held {
+                            raw_delta.signum()
+                        } else {
+                            step * 2
+                        };
                         entry.amount = (entry.amount + d).clamp(-127, 127);
                     }
                     2 => {
@@ -2082,7 +1931,11 @@ impl Tbd16Runtime {
             }
             Overlay::MidiCcMap { param_idx, .. } => {
                 let tr = &mut self.sequencer.tracks[self.active_track];
-                let cur: i32 = tr.midi_cc_map.get(&param_idx).map(|&c| c as i32).unwrap_or(-1);
+                let cur: i32 = tr
+                    .midi_cc_map
+                    .get(&param_idx)
+                    .map(|&c| c as i32)
+                    .unwrap_or(-1);
                 let next = (cur + raw_delta.signum()).clamp(-1, 127);
                 if next < 0 {
                     tr.midi_cc_map.remove(&param_idx);
@@ -2104,27 +1957,32 @@ impl Tbd16Runtime {
             Screen::SoundPresetBrowser => {
                 let n = self
                     .sd_library
-                    .presets_for_machines(&self.sequencer.tracks[self.active_track].available_machines)
+                    .presets_for_machines(
+                        &self.sequencer.tracks[self.active_track].available_machines,
+                    )
                     .len();
                 if n > 0 {
-                    self.sound_preset_cursor =
-                        (self.sound_preset_cursor as i32 + raw_delta.signum()).rem_euclid(n as i32)
-                            as usize;
+                    self.sound_preset_cursor = (self.sound_preset_cursor as i32
+                        + raw_delta.signum())
+                    .rem_euclid(n as i32) as usize;
                     self.apply_selected_sound_preset(true);
                 }
             }
             Screen::TrackKitBrowser => {
                 let n = self.sd_library.track_kits.len();
                 if n > 0 {
-                    self.track_kit_cursor =
-                        (self.track_kit_cursor as i32 + raw_delta.signum()).rem_euclid(n as i32)
-                            as usize;
+                    self.track_kit_cursor = (self.track_kit_cursor as i32 + raw_delta.signum())
+                        .rem_euclid(n as i32) as usize;
                 }
             }
             Screen::SdSampleBrowser => {
                 let n = self.sd_library.samples.len();
                 if n > 0 {
-                    let jump = if col >= 2 { raw_delta.signum() * 8 } else { raw_delta.signum() };
+                    let jump = if col >= 2 {
+                        raw_delta.signum() * 8
+                    } else {
+                        raw_delta.signum()
+                    };
                     self.sd_sample_cursor =
                         (self.sd_sample_cursor as i32 + jump).rem_euclid(n as i32) as usize;
                 }
@@ -2166,7 +2024,11 @@ impl Tbd16Runtime {
                         let scaled = if self.hyper_held {
                             raw_delta.signum()
                         } else if self.held_step.is_some() {
-                            if max_v > 127 { raw_delta * 32 } else { raw_delta }
+                            if max_v > 127 {
+                                raw_delta * 32
+                            } else {
+                                raw_delta
+                            }
                         } else if max_v > 127 {
                             step * 48
                         } else if max_v <= 16 {
@@ -2182,7 +2044,8 @@ impl Tbd16Runtime {
                             let base_val = tr.param_values.get(pidx).copied().unwrap_or(pdef.def);
                             let pat = tr.active_pattern_data_mut();
                             if step_idx < pat.steps.len() {
-                                let cur = *pat.steps[step_idx].plocks.get(&pidx).unwrap_or(&base_val);
+                                let cur =
+                                    *pat.steps[step_idx].plocks.get(&pidx).unwrap_or(&base_val);
                                 let next = (cur + scaled).clamp(0, max_v);
                                 pat.steps[step_idx].plocks.insert(pidx, next);
                             }
@@ -2201,7 +2064,7 @@ impl Tbd16Runtime {
                                     pat.steps[cur].plocks.insert(pidx, next);
                                 }
                             }
-                            let cc = tr.base_cc.saturating_add(pdef.ctrl);
+                            let cc = param_cc(tr.base_cc, pdef.ctrl);
                             let cc_val = pdef.to_midi_cc7(next);
                             let ch = tr.midi_channel & 0x0F;
                             self.engine.queue_midi(&[0xB0 | ch, cc, cc_val]);
@@ -2211,7 +2074,11 @@ impl Tbd16Runtime {
             }
             Screen::TrackMixer => {
                 let tr = &mut self.sequencer.tracks[self.active_track];
-                let delta = if self.hyper_held { raw_delta.signum() * 32 } else { step * 64 };
+                let delta = if self.hyper_held {
+                    raw_delta.signum() * 32
+                } else {
+                    step * 64
+                };
                 let ch_prefix = format!("ch{}", self.active_track + 1);
                 match col {
                     0 => {
@@ -2224,11 +2091,15 @@ impl Tbd16Runtime {
                     }
                     2 => {
                         tr.send_fx1 = (tr.send_fx1 + delta).clamp(0, 4095);
-                        let _ = self.engine.set_param(&format!("{ch_prefix}_fx1"), tr.send_fx1);
+                        let _ = self
+                            .engine
+                            .set_param(&format!("{ch_prefix}_fx1"), tr.send_fx1);
                     }
                     3 => {
                         tr.send_fx2 = (tr.send_fx2 + delta).clamp(0, 4095);
-                        let _ = self.engine.set_param(&format!("{ch_prefix}_fx2"), tr.send_fx2);
+                        let _ = self
+                            .engine
+                            .set_param(&format!("{ch_prefix}_fx2"), tr.send_fx2);
                     }
                     _ => {}
                 }
@@ -2238,21 +2109,33 @@ impl Tbd16Runtime {
                 if self.track_params_page == 0 {
                     match col {
                         0 => {
-                            tr.mode = if raw_delta > 0 { tr.mode.next() } else { tr.mode.prev() };
+                            tr.mode = if raw_delta > 0 {
+                                tr.mode.next()
+                            } else {
+                                tr.mode.prev()
+                            };
                             if tr.mode == crate::sequencer::TrackPlayMode::Eucl {
                                 tr.apply_euclidean();
                             }
                         }
                         1 => {
                             let pat = tr.active_pattern_data_mut();
-                            pat.length = (pat.length as i32 + raw_delta.signum()).clamp(1, 64) as usize;
+                            pat.length =
+                                (pat.length as i32 + raw_delta.signum()).clamp(1, 64) as usize;
+                            tr.early_fired_step = None;
                         }
                         2 => {
-                            tr.speed = if raw_delta > 0 { tr.speed.next() } else { tr.speed.prev() };
+                            tr.speed = if raw_delta > 0 {
+                                tr.speed.next()
+                            } else {
+                                tr.speed.prev()
+                            };
                         }
                         3 => {
                             tr.active_pattern = (tr.active_pattern as i32 + raw_delta.signum())
-                                .rem_euclid(NUM_PATTERNS as i32) as usize;
+                                .rem_euclid(NUM_PATTERNS as i32)
+                                as usize;
+                            tr.early_fired_step = None;
                         }
                         _ => {}
                     }
@@ -2267,33 +2150,46 @@ impl Tbd16Runtime {
                                 };
                             }
                             1 => {
-                                tr.arp.steps = (tr.arp.steps as i32 + raw_delta.signum()).clamp(1, 8) as u8;
+                                tr.arp.steps =
+                                    (tr.arp.steps as i32 + raw_delta.signum()).clamp(1, 8) as u8;
                             }
                             2 => {
-                                tr.arp.interval = (tr.arp.interval as i32 + raw_delta.signum()).clamp(-12, 12) as i8;
+                                tr.arp.interval = (tr.arp.interval as i32 + raw_delta.signum())
+                                    .clamp(-12, 12)
+                                    as i8;
                             }
                             3 => {
-                                tr.arp.octaves = (tr.arp.octaves as i32 + raw_delta.signum()).clamp(1, 4) as u8;
+                                tr.arp.octaves =
+                                    (tr.arp.octaves as i32 + raw_delta.signum()).clamp(1, 4) as u8;
                             }
                             _ => {}
                         },
                         crate::sequencer::TrackPlayMode::Eucl => match col {
                             0 => {
-                                tr.eucl_k = (tr.eucl_k as i32 + raw_delta.signum()).clamp(0, tr.eucl_n as i32) as usize;
+                                tr.eucl_k = (tr.eucl_k as i32 + raw_delta.signum())
+                                    .clamp(0, tr.eucl_n as i32)
+                                    as usize;
                                 tr.apply_euclidean();
                             }
                             1 => {
-                                tr.eucl_n = (tr.eucl_n as i32 + raw_delta.signum()).clamp(1, 64) as usize;
+                                tr.eucl_n =
+                                    (tr.eucl_n as i32 + raw_delta.signum()).clamp(1, 64) as usize;
                                 tr.eucl_k = tr.eucl_k.min(tr.eucl_n);
                                 tr.apply_euclidean();
                             }
                             2 => {
                                 let n = tr.eucl_n.max(1) as i32;
-                                tr.eucl_rot = (tr.eucl_rot as i32 + raw_delta.signum()).rem_euclid(n) as usize;
+                                tr.eucl_rot = (tr.eucl_rot as i32 + raw_delta.signum())
+                                    .rem_euclid(n)
+                                    as usize;
                                 tr.apply_euclidean();
                             }
                             3 => {
-                                tr.speed = if raw_delta > 0 { tr.speed.next() } else { tr.speed.prev() };
+                                tr.speed = if raw_delta > 0 {
+                                    tr.speed.next()
+                                } else {
+                                    tr.speed.prev()
+                                };
                             }
                             _ => {}
                         },
@@ -2302,23 +2198,39 @@ impl Tbd16Runtime {
                 }
             }
             Screen::GlobalSound => {
-                let d = if self.hyper_held { raw_delta.signum() * 32 } else { step * 64 };
+                let d = if self.hyper_held {
+                    raw_delta.signum() * 32
+                } else {
+                    step * 64
+                };
                 match col {
                     0 => {
-                        self.global_fx.input_level = (self.global_fx.input_level + d).clamp(0, 4095);
-                        let _ = self.engine.set_param("ch16_lev", self.global_fx.input_level);
+                        self.global_fx.input_level =
+                            (self.global_fx.input_level + d).clamp(0, 4095);
+                        let _ = self
+                            .engine
+                            .set_param("ch16_lev", self.global_fx.input_level);
                     }
                     1 => {
-                        self.global_fx.delay_level = (self.global_fx.delay_level + d).clamp(0, 4095);
-                        let _ = self.engine.set_param("fx1_amount", self.global_fx.delay_level);
+                        self.global_fx.delay_level =
+                            (self.global_fx.delay_level + d).clamp(0, 4095);
+                        let _ = self
+                            .engine
+                            .set_param("fx1_amount", self.global_fx.delay_level);
                     }
                     2 => {
-                        self.global_fx.reverb_level = (self.global_fx.reverb_level + d).clamp(0, 4095);
-                        let _ = self.engine.set_param("fx2_amount", self.global_fx.reverb_level);
+                        self.global_fx.reverb_level =
+                            (self.global_fx.reverb_level + d).clamp(0, 4095);
+                        let _ = self
+                            .engine
+                            .set_param("fx2_amount", self.global_fx.reverb_level);
                     }
                     3 => {
-                        self.global_fx.master_level = (self.global_fx.master_level + d).clamp(0, 4095);
-                        let _ = self.engine.set_param("sum_lev", self.global_fx.master_level);
+                        self.global_fx.master_level =
+                            (self.global_fx.master_level + d).clamp(0, 4095);
+                        let _ = self
+                            .engine
+                            .set_param("sum_lev", self.global_fx.master_level);
                     }
                     _ => {}
                 }
@@ -2326,7 +2238,11 @@ impl Tbd16Runtime {
             Screen::Mixer => {
                 let track_idx = self.mixer_group_page * 4 + col;
                 if track_idx < NUM_TRACKS {
-                    let d = if self.hyper_held { raw_delta.signum() * 32 } else { step * 64 };
+                    let d = if self.hyper_held {
+                        raw_delta.signum() * 32
+                    } else {
+                        step * 64
+                    };
                     let ch_prefix = format!("ch{}", track_idx + 1);
                     let tr = &mut self.sequencer.tracks[track_idx];
                     match self.mixer_param_row {
@@ -2340,11 +2256,15 @@ impl Tbd16Runtime {
                         }
                         2 => {
                             tr.send_fx1 = (tr.send_fx1 + d).clamp(0, 4095);
-                            let _ = self.engine.set_param(&format!("{ch_prefix}_fx1"), tr.send_fx1);
+                            let _ = self
+                                .engine
+                                .set_param(&format!("{ch_prefix}_fx1"), tr.send_fx1);
                         }
                         3 => {
                             tr.send_fx2 = (tr.send_fx2 + d).clamp(0, 4095);
-                            let _ = self.engine.set_param(&format!("{ch_prefix}_fx2"), tr.send_fx2);
+                            let _ = self
+                                .engine
+                                .set_param(&format!("{ch_prefix}_fx2"), tr.send_fx2);
                         }
                         4 => {
                             // Filter cutoff row: modulate track's cutoff/tone parameter if present
@@ -2372,7 +2292,7 @@ impl Tbd16Runtime {
                                     }
                                     let next = (tr.param_values[pidx] + fd).clamp(0, max_v);
                                     tr.param_values[pidx] = next;
-                                    let cc = tr.base_cc.saturating_add(pdef.ctrl);
+                                    let cc = param_cc(tr.base_cc, pdef.ctrl);
                                     let cc_val = pdef.to_midi_cc7(next);
                                     let ch = tr.midi_channel & 0x0F;
                                     self.engine.queue_midi(&[0xB0 | ch, cc, cc_val]);
@@ -2385,60 +2305,92 @@ impl Tbd16Runtime {
             }
             Screen::Tempo => match col {
                 0 => {
-                    let delta_bpm = if self.hyper_held { raw_delta as f32 * 0.1 } else { raw_delta as f32 };
+                    let delta_bpm = if self.hyper_held {
+                        raw_delta as f32 * 0.1
+                    } else {
+                        raw_delta as f32
+                    };
                     self.sequencer.bpm = (self.sequencer.bpm + delta_bpm).clamp(30.0, 300.0);
                 }
                 1 => {
-                    self.sequencer.shuffle = (self.sequencer.shuffle + raw_delta as f32).clamp(0.0, 100.0);
+                    self.sequencer.shuffle =
+                        (self.sequencer.shuffle + raw_delta as f32).clamp(0.0, 100.0);
                 }
                 2 => {
-                    self.sequencer.time_sig_top =
-                        (self.sequencer.time_sig_top as i32 + raw_delta.signum()).clamp(1, 16) as u8;
+                    self.sequencer.time_sig_top = (self.sequencer.time_sig_top as i32
+                        + raw_delta.signum())
+                    .clamp(1, 16) as u8;
                 }
                 3 => {
-                    self.sequencer.time_sig_bottom =
-                        (self.sequencer.time_sig_bottom as i32 + raw_delta.signum()).clamp(1, 16) as u8;
+                    self.sequencer.time_sig_bottom = (self.sequencer.time_sig_bottom as i32
+                        + raw_delta.signum())
+                    .clamp(1, 16) as u8;
                 }
                 _ => {}
             },
             Screen::Fx1 => {
-                let d = if self.hyper_held { raw_delta.signum() * 32 } else { step * 64 };
+                let d = if self.hyper_held {
+                    raw_delta.signum() * 32
+                } else {
+                    step * 64
+                };
                 match self.fx1_page {
                     0 => match col {
                         0 => {
                             self.global_fx.fx1_time = (self.global_fx.fx1_time + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx1_time_ms", self.global_fx.fx1_time);
+                            let _ = self
+                                .engine
+                                .set_param("fx1_time_ms", self.global_fx.fx1_time);
                         }
                         1 => {
-                            self.global_fx.fx1_feedback = (self.global_fx.fx1_feedback + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx1_feedback", self.global_fx.fx1_feedback);
+                            self.global_fx.fx1_feedback =
+                                (self.global_fx.fx1_feedback + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx1_feedback", self.global_fx.fx1_feedback);
                         }
                         2 => {
-                            self.global_fx.fx1_width = (self.global_fx.fx1_width + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx1_st_width", self.global_fx.fx1_width);
+                            self.global_fx.fx1_width =
+                                (self.global_fx.fx1_width + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx1_st_width", self.global_fx.fx1_width);
                         }
                         3 => {
-                            self.global_fx.delay_level = (self.global_fx.delay_level + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx1_amount", self.global_fx.delay_level);
+                            self.global_fx.delay_level =
+                                (self.global_fx.delay_level + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx1_amount", self.global_fx.delay_level);
                         }
                         _ => {}
                     },
                     1 => match col {
                         0 => {
                             self.global_fx.fx1_sync = raw_delta > 0;
-                            let _ = self.engine.set_param("fx1_sync", i32::from(self.global_fx.fx1_sync));
+                            let _ = self
+                                .engine
+                                .set_param("fx1_sync", i32::from(self.global_fx.fx1_sync));
                         }
                         1 => {
                             self.global_fx.fx1_freeze = raw_delta > 0;
-                            let _ = self.engine.set_param("fx1_freeze", i32::from(self.global_fx.fx1_freeze));
+                            let _ = self
+                                .engine
+                                .set_param("fx1_freeze", i32::from(self.global_fx.fx1_freeze));
                         }
                         2 => {
                             self.global_fx.fx1_tape_digital = raw_delta > 0;
-                            let _ = self.engine.set_param("fx1_tape_digital", i32::from(self.global_fx.fx1_tape_digital));
+                            let _ = self.engine.set_param(
+                                "fx1_tape_digital",
+                                i32::from(self.global_fx.fx1_tape_digital),
+                            );
                         }
                         3 => {
-                            self.global_fx.fx1_fx_send = (self.global_fx.fx1_fx_send + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx1_fx_send", self.global_fx.fx1_fx_send);
+                            self.global_fx.fx1_fx_send =
+                                (self.global_fx.fx1_fx_send + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx1_fx_send", self.global_fx.fx1_fx_send);
                         }
                         _ => {}
                     },
@@ -2448,23 +2400,36 @@ impl Tbd16Runtime {
                             let _ = self.engine.set_param("fx1_base", self.global_fx.fx1_base);
                         }
                         1 => {
-                            self.global_fx.fx1_filter_width = (self.global_fx.fx1_filter_width + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx1_width", self.global_fx.fx1_filter_width);
+                            self.global_fx.fx1_filter_width =
+                                (self.global_fx.fx1_filter_width + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx1_width", self.global_fx.fx1_filter_width);
                         }
                         2 => {
-                            self.global_fx.fx1_input_hp = (self.global_fx.fx1_input_hp + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx1_input_hp", self.global_fx.fx1_input_hp);
+                            self.global_fx.fx1_input_hp =
+                                (self.global_fx.fx1_input_hp + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx1_input_hp", self.global_fx.fx1_input_hp);
                         }
                         3 => {
-                            self.global_fx.delay_level = (self.global_fx.delay_level + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx1_amount", self.global_fx.delay_level);
+                            self.global_fx.delay_level =
+                                (self.global_fx.delay_level + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx1_amount", self.global_fx.delay_level);
                         }
                         _ => {}
                     },
                 }
             }
             Screen::Fx2 => {
-                let d = if self.hyper_held { raw_delta.signum() * 32 } else { step * 64 };
+                let d = if self.hyper_held {
+                    raw_delta.signum() * 32
+                } else {
+                    step * 64
+                };
                 match self.fx2_page {
                     0 => match col {
                         0 => {
@@ -2476,61 +2441,88 @@ impl Tbd16Runtime {
                             let _ = self.engine.set_param("fx2_lp", self.global_fx.fx2_lp);
                         }
                         2 => {
-                            self.global_fx.fx2_diffuse = (self.global_fx.fx2_diffuse + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx2_diffuse", self.global_fx.fx2_diffuse);
+                            self.global_fx.fx2_diffuse =
+                                (self.global_fx.fx2_diffuse + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx2_diffuse", self.global_fx.fx2_diffuse);
                         }
                         3 => {
-                            self.global_fx.reverb_level = (self.global_fx.reverb_level + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx2_amount", self.global_fx.reverb_level);
+                            self.global_fx.reverb_level =
+                                (self.global_fx.reverb_level + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx2_amount", self.global_fx.reverb_level);
                         }
                         _ => {}
                     },
                     _ => match col {
                         0 => {
-                            self.global_fx.fx2_input_gain = (self.global_fx.fx2_input_gain + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx2_input_gain", self.global_fx.fx2_input_gain);
+                            self.global_fx.fx2_input_gain =
+                                (self.global_fx.fx2_input_gain + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx2_input_gain", self.global_fx.fx2_input_gain);
                         }
                         1 => {
-                            self.global_fx.fx2_predelay = (self.global_fx.fx2_predelay + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx2_predelay", self.global_fx.fx2_predelay);
+                            self.global_fx.fx2_predelay =
+                                (self.global_fx.fx2_predelay + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx2_predelay", self.global_fx.fx2_predelay);
                         }
                         2 => {
                             self.global_fx.fx2_hp = (self.global_fx.fx2_hp + d).clamp(0, 4095);
                             let _ = self.engine.set_param("fx2_hp", self.global_fx.fx2_hp);
                         }
                         3 => {
-                            self.global_fx.reverb_level = (self.global_fx.reverb_level + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("fx2_amount", self.global_fx.reverb_level);
+                            self.global_fx.reverb_level =
+                                (self.global_fx.reverb_level + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("fx2_amount", self.global_fx.reverb_level);
                         }
                         _ => {}
                     },
                 }
             }
             Screen::Master => {
-                let d = if self.hyper_held { raw_delta.signum() * 32 } else { step * 64 };
+                let d = if self.hyper_held {
+                    raw_delta.signum() * 32
+                } else {
+                    step * 64
+                };
                 match self.master_page {
                     0 => match col {
                         0 => {
-                            self.global_fx.master_level = (self.global_fx.master_level + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("sum_lev", self.global_fx.master_level);
+                            self.global_fx.master_level =
+                                (self.global_fx.master_level + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("sum_lev", self.global_fx.master_level);
                         }
                         1 => {
-                            self.global_fx.master_drive = (self.global_fx.master_drive + d).clamp(0, 4095);
-                            let _ = self.engine.set_param("sum_drive", self.global_fx.master_drive);
+                            self.global_fx.master_drive =
+                                (self.global_fx.master_drive + d).clamp(0, 4095);
+                            let _ = self
+                                .engine
+                                .set_param("sum_drive", self.global_fx.master_drive);
                         }
                         2 => {
                             self.global_fx.comp_mix = (self.global_fx.comp_mix + d).clamp(0, 4095);
                             let _ = self.engine.set_param("c_mix", self.global_fx.comp_mix);
                         }
                         3 => {
-                            self.global_fx.comp_thresh = (self.global_fx.comp_thresh + d).clamp(0, 4095);
+                            self.global_fx.comp_thresh =
+                                (self.global_fx.comp_thresh + d).clamp(0, 4095);
                             let _ = self.engine.set_param("c_thres", self.global_fx.comp_thresh);
                         }
                         _ => {}
                     },
                     _ => match col {
                         0 => {
-                            self.global_fx.comp_ratio = (self.global_fx.comp_ratio + d).clamp(0, 4095);
+                            self.global_fx.comp_ratio =
+                                (self.global_fx.comp_ratio + d).clamp(0, 4095);
                             let _ = self.engine.set_param("c_ratio", self.global_fx.comp_ratio);
                         }
                         1 => {
@@ -2542,7 +2534,8 @@ impl Tbd16Runtime {
                             let _ = self.engine.set_param("c_rel", self.global_fx.comp_rel);
                         }
                         3 => {
-                            self.global_fx.comp_gain = (self.global_fx.comp_gain + d).clamp(0, 4095);
+                            self.global_fx.comp_gain =
+                                (self.global_fx.comp_gain + d).clamp(0, 4095);
                             let _ = self.engine.set_param("c_gain", self.global_fx.comp_gain);
                         }
                         _ => {}
@@ -2649,7 +2642,7 @@ impl Tbd16Runtime {
                             tr.param_values.resize(pidx + 1, pdef.def);
                         }
                         tr.param_values[pidx] = pdef.def;
-                        let cc = tr.base_cc.saturating_add(pdef.ctrl);
+                        let cc = param_cc(tr.base_cc, pdef.ctrl);
                         let cc_val = pdef.to_midi_cc7(pdef.def);
                         let ch = tr.midi_channel & 0x0F;
                         self.engine.queue_midi(&[0xB0 | ch, cc, cc_val]);
@@ -2728,7 +2721,11 @@ impl Tbd16Runtime {
                 let idx = self.ctag_param_page * 4 + col;
                 if let Some(spec) = self.ctag_active_params.get_mut(idx) {
                     let next = if spec.max - spec.min == 1 {
-                        if spec.current == spec.min { spec.max } else { spec.min }
+                        if spec.current == spec.min {
+                            spec.max
+                        } else {
+                            spec.min
+                        }
                     } else {
                         (spec.min + spec.max) / 2
                     };
@@ -2754,6 +2751,7 @@ impl Tbd16Runtime {
                     self.show_toast(format!("LAUNCH ALL -> P{}", pat + 1));
                 } else {
                     self.sequencer.tracks[self.active_track].active_pattern = pat;
+                    self.sequencer.clear_early_fired(Some(self.active_track));
                     self.show_toast(format!("T{} -> P{}", self.active_track + 1, pat + 1));
                 }
                 UiAction::None
@@ -2761,14 +2759,17 @@ impl Tbd16Runtime {
             Screen::Sound => {
                 // Close or interact with Parameter Editor / MIDI CC Map overlay
                 match self.overlay {
-                    Overlay::ParamEditor { param_idx, col: open_col } => {
+                    Overlay::ParamEditor {
+                        param_idx,
+                        col: open_col,
+                    } => {
                         if col == open_col {
                             self.overlay = Overlay::None;
                         } else if col == 0 {
                             let entry = self.sequencer.tracks[self.active_track]
                                 .param_auto
                                 .entry(param_idx)
-                                .or_insert_with(ParamAutomation::default);
+                                .or_default();
                             entry.mode = entry.mode.next();
                         } else {
                             self.overlay = Overlay::None;
@@ -2795,7 +2796,10 @@ impl Tbd16Runtime {
                     self.show_toast("P-LOCK CLEARED");
                 } else if self.shift_held {
                     // SHIFT + Click Knob -> open MIDI CC Map editor overlay (official TBD-16)
-                    self.overlay = Overlay::MidiCcMap { param_idx: pidx, col };
+                    self.overlay = Overlay::MidiCcMap {
+                        param_idx: pidx,
+                        col,
+                    };
                 } else {
                     // Official TBD-16: Click Knob on Sound screen opens Parameter Editor overlay (LFO / Rand / Fixed)
                     // (Binary on/off parameters still toggle immediately if max==1!)
@@ -2815,7 +2819,7 @@ impl Tbd16Runtime {
                             }
                             let next = if tr.param_values[pidx] == 0 { 1 } else { 0 };
                             tr.param_values[pidx] = next;
-                            let cc = tr.base_cc.saturating_add(pdef.ctrl);
+                            let cc = param_cc(tr.base_cc, pdef.ctrl);
                             let cc_val = pdef.to_midi_cc7(next);
                             let ch = tr.midi_channel & 0x0F;
                             self.engine.queue_midi(&[0xB0 | ch, cc, cc_val]);
@@ -2825,7 +2829,10 @@ impl Tbd16Runtime {
                                 if next != 0 { "ON" } else { "OFF" }
                             ));
                         } else {
-                            self.overlay = Overlay::ParamEditor { param_idx: pidx, col };
+                            self.overlay = Overlay::ParamEditor {
+                                param_idx: pidx,
+                                col,
+                            };
                         }
                     }
                 }
@@ -2878,6 +2885,7 @@ impl Tbd16Runtime {
                         }
                         1 => {
                             tr.active_pattern_data_mut().length = 16;
+                            tr.early_fired_step = None;
                             self.show_toast("LENGTH: 16");
                         }
                         2 => {
@@ -3030,7 +3038,11 @@ impl Tbd16Runtime {
                         if self.sequencer.playing {
                             self.sequencer.reset_playhead();
                         }
-                        self.show_toast(if self.sequencer.playing { "PLAY" } else { "STOP" });
+                        self.show_toast(if self.sequencer.playing {
+                            "PLAY"
+                        } else {
+                            "STOP"
+                        });
                     }
                     _ => {}
                 }
@@ -3065,18 +3077,37 @@ impl Tbd16Runtime {
                     1 => match col {
                         0 => {
                             self.global_fx.fx1_sync = !self.global_fx.fx1_sync;
-                            let _ = self.engine.set_param("fx1_sync", i32::from(self.global_fx.fx1_sync));
-                            self.show_toast(if self.global_fx.fx1_sync { "DLY SYNC ON" } else { "DLY SYNC OFF" });
+                            let _ = self
+                                .engine
+                                .set_param("fx1_sync", i32::from(self.global_fx.fx1_sync));
+                            self.show_toast(if self.global_fx.fx1_sync {
+                                "DLY SYNC ON"
+                            } else {
+                                "DLY SYNC OFF"
+                            });
                         }
                         1 => {
                             self.global_fx.fx1_freeze = !self.global_fx.fx1_freeze;
-                            let _ = self.engine.set_param("fx1_freeze", i32::from(self.global_fx.fx1_freeze));
-                            self.show_toast(if self.global_fx.fx1_freeze { "DLY FREEZE ON" } else { "DLY FREEZE OFF" });
+                            let _ = self
+                                .engine
+                                .set_param("fx1_freeze", i32::from(self.global_fx.fx1_freeze));
+                            self.show_toast(if self.global_fx.fx1_freeze {
+                                "DLY FREEZE ON"
+                            } else {
+                                "DLY FREEZE OFF"
+                            });
                         }
                         2 => {
                             self.global_fx.fx1_tape_digital = !self.global_fx.fx1_tape_digital;
-                            let _ = self.engine.set_param("fx1_tape_digital", i32::from(self.global_fx.fx1_tape_digital));
-                            self.show_toast(if self.global_fx.fx1_tape_digital { "DLY: DIGITAL" } else { "DLY: TAPE" });
+                            let _ = self.engine.set_param(
+                                "fx1_tape_digital",
+                                i32::from(self.global_fx.fx1_tape_digital),
+                            );
+                            self.show_toast(if self.global_fx.fx1_tape_digital {
+                                "DLY: DIGITAL"
+                            } else {
+                                "DLY: TAPE"
+                            });
                         }
                         3 => {
                             self.global_fx.fx1_fx_send = 0;
@@ -3209,8 +3240,14 @@ impl Tbd16Runtime {
                         }
                         3 => {
                             self.global_fx.comp_lpf = !self.global_fx.comp_lpf;
-                            let _ = self.engine.set_param("c_lpf", i32::from(self.global_fx.comp_lpf));
-                            self.show_toast(if self.global_fx.comp_lpf { "SC LPF ON" } else { "SC LPF OFF" });
+                            let _ = self
+                                .engine
+                                .set_param("c_lpf", i32::from(self.global_fx.comp_lpf));
+                            self.show_toast(if self.global_fx.comp_lpf {
+                                "SC LPF ON"
+                            } else {
+                                "SC LPF OFF"
+                            });
                         }
                         _ => {}
                     },
@@ -3229,6 +3266,8 @@ impl Tbd16Runtime {
             return;
         }
         tr.machine_idx = (tr.machine_idx as i32 + dir).rem_euclid(n as i32) as usize;
+        // Locks/automation are parameter indices of the old machine: drop them
+        tr.clear_param_locks_and_automation();
         let mid = tr.active_machine_id().to_string();
         if let Some(mdef) = self.defs.machine_by_id(&mid) {
             tr.param_values = mdef.parameters.iter().map(|p| p.def).collect();
@@ -3237,9 +3276,15 @@ impl Tbd16Runtime {
             }
         }
         let vm = self.sd_library.volmult_for_machine(&mid);
-        let _ = self.engine.set_track_machine(self.active_track as u8, &mid, vm);
+        let _ = self
+            .engine
+            .set_track_machine(self.active_track as u8, &mid, vm);
         self.param_page = 0;
-        self.show_toast(format!("T{} -> {}", self.active_track + 1, mid.to_uppercase()));
+        self.show_toast(format!(
+            "T{} -> {}",
+            self.active_track + 1,
+            mid.to_uppercase()
+        ));
     }
 
     fn active_track_param_count(&self) -> usize {
@@ -3258,14 +3303,19 @@ impl Tbd16Runtime {
     fn update_leds(&mut self) {
         // FUNC1 LED: frosted neutral gray when off, crisp mint/amber when Project/Firmware menu active
         self.leds.func1_rgb = match self.screen {
-            Screen::ProjectMenu | Screen::CtagPluginBrowser | Screen::FirmwareInfo => [145, 245, 160],
+            Screen::ProjectMenu | Screen::CtagPluginBrowser | Screen::FirmwareInfo => {
+                [145, 245, 160]
+            }
             _ => [118, 124, 128],
         };
         // FUNC2 LED: frosted neutral gray when off, crisp cyan-white when in Global/Mixer/Tempo/FX
         self.leds.func2_rgb = match self.screen {
-            Screen::GlobalSound | Screen::Mixer | Screen::Tempo | Screen::Fx1 | Screen::Fx2 | Screen::Master => {
-                [135, 215, 255]
-            }
+            Screen::GlobalSound
+            | Screen::Mixer
+            | Screen::Tempo
+            | Screen::Fx1
+            | Screen::Fx2
+            | Screen::Master => [135, 215, 255],
             _ => [118, 124, 128],
         };
         // Center status LED above REC: soft pastel lavender-pink-white (matching actual TBD-16 photo!), red in live rec
@@ -3321,7 +3371,8 @@ impl Tbd16Runtime {
                         let step_idx = self.step_page * 16 + i;
                         let is_playhead = self.sequencer.playing && tr.current_step == step_idx;
                         let is_active = step_idx < pat.length && pat.steps[step_idx].active;
-                        let has_plock = step_idx < pat.length && !pat.steps[step_idx].plocks.is_empty();
+                        let has_plock =
+                            step_idx < pat.length && !pat.steps[step_idx].plocks.is_empty();
 
                         if is_playhead {
                             if is_active {
@@ -3349,12 +3400,19 @@ impl Tbd16Runtime {
 
         if self.global_fx.master_muted {
             self.oled.stroke_rect(8, 14, 112, 36, true);
-            self.oled.draw_text_centered(64, 24, 16, "MASTER MUTED", true);
-            self.oled.draw_text_centered(64, 37, 18, "CLICK K4 UNMUTE", true);
+            self.oled
+                .draw_text_centered(64, 24, 16, "MASTER MUTED", true);
+            self.oled
+                .draw_text_centered(64, 37, 18, "CLICK K4 UNMUTE", true);
             return;
         }
 
-        let track_flashes: Vec<f32> = self.sequencer.tracks.iter().map(|t| t.trigger_flash).collect();
+        let track_flashes: Vec<f32> = self
+            .sequencer
+            .tracks
+            .iter()
+            .map(|t| t.trigger_flash)
+            .collect();
         let tr = &self.sequencer.tracks[self.active_track];
         let pat = tr.active_pattern_data();
         let step_actives: Vec<bool> = (0..16)
@@ -3407,7 +3465,7 @@ impl Tbd16Runtime {
 
                 let mdef = self.defs.machine_by_id(mid);
                 let total_params = mdef.map(|m| m.parameters.len()).unwrap_or(0);
-                let pages = ((total_params.max(1) + 3) / 4).max(1);
+                let pages = total_params.max(1).div_ceil(4);
 
                 let cols: [OledParamColumn; 4] = std::array::from_fn(|c| {
                     let pidx = self.param_page * 4 + c;
@@ -3416,7 +3474,9 @@ impl Tbd16Runtime {
                         let mut locked = false;
                         if let Some(hs) = self.held_step {
                             let sidx = self.step_page * 16 + hs;
-                            if let Some(&lv) = pat.steps.get(sidx).and_then(|st| st.plocks.get(&pidx)) {
+                            if let Some(&lv) =
+                                pat.steps.get(sidx).and_then(|st| st.plocks.get(&pidx))
+                            {
                                 val = lv;
                                 locked = true;
                             }
@@ -3445,8 +3505,12 @@ impl Tbd16Runtime {
                     }
                 });
 
-                self.oled
-                    .draw_four_param_columns(&cols, self.param_page, pages, self.last_touched_knob);
+                self.oled.draw_four_param_columns(
+                    &cols,
+                    self.param_page,
+                    pages,
+                    self.last_touched_knob,
+                );
             }
             Screen::TrackMixer => {
                 self.oled.draw_groovebox_header(
@@ -3630,14 +3694,26 @@ impl Tbd16Runtime {
                             OledParamColumn {
                                 label: "Copy".into(),
                                 value_text: "CLK".into(),
-                                norm: if self.sequencer.pattern_clipboard.is_some() { 1.0 } else { 0.2 },
+                                norm: if self.sequencer.pattern_clipboard.is_some() {
+                                    1.0
+                                } else {
+                                    0.2
+                                },
                                 graphic: ParamGraphic::LevelBar,
                                 locked: false,
                             },
                             OledParamColumn {
                                 label: "Past".into(),
-                                value_text: if self.sequencer.pattern_clipboard.is_some() { "RDY".into() } else { "---".into() },
-                                norm: if self.sequencer.pattern_clipboard.is_some() { 1.0 } else { 0.0 },
+                                value_text: if self.sequencer.pattern_clipboard.is_some() {
+                                    "RDY".into()
+                                } else {
+                                    "---".into()
+                                },
+                                norm: if self.sequencer.pattern_clipboard.is_some() {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
                                 graphic: ParamGraphic::LevelBar,
                                 locked: false,
                             },
@@ -3658,16 +3734,28 @@ impl Tbd16Runtime {
                         ],
                     }
                 };
-                self.oled
-                    .draw_four_param_columns(&cols, self.track_params_page, 2, self.last_touched_knob);
+                self.oled.draw_four_param_columns(
+                    &cols,
+                    self.track_params_page,
+                    2,
+                    self.last_touched_knob,
+                );
             }
             Screen::GlobalSound => {
                 self.oled.draw_text(0, 0, "GLOBAL SOUND", true);
-                self.oled
-                    .draw_text(86, 0, &format!("{:3}BPM", self.sequencer.bpm.round() as i32), true);
+                self.oled.draw_text(
+                    86,
+                    0,
+                    &format!("{:3}BPM", self.sequencer.bpm.round() as i32),
+                    true,
+                );
                 self.oled.draw_hline(0, 127, 10, true);
-                self.oled
-                    .draw_text(0, 14, &format!("FW: {}", self.firmware.active_plugin_id), true);
+                self.oled.draw_text(
+                    0,
+                    14,
+                    &format!("FW: {}", self.firmware.active_plugin_id),
+                    true,
+                );
                 // Live stereo level meter bar
                 let ml = (self.peak_l.clamp(0.0, 1.0) * 56.0) as i32;
                 let mr = (self.peak_r.clamp(0.0, 1.0) * 56.0) as i32;
@@ -3725,7 +3813,11 @@ impl Tbd16Runtime {
                     let t = &self.sequencer.tracks[ti];
                     let (value_text, norm, graphic) = match self.mixer_param_row {
                         0 => (
-                            if t.muted { "MUTE".into() } else { format_level_db(t.level) },
+                            if t.muted {
+                                "MUTE".into()
+                            } else {
+                                format_level_db(t.level)
+                            },
                             t.level as f32 / 4095.0,
                             ParamGraphic::LevelBar,
                         ),
@@ -3778,8 +3870,12 @@ impl Tbd16Runtime {
                         locked: t.muted,
                     }
                 });
-                self.oled
-                    .draw_four_param_columns(&cols, self.mixer_group_page, 4, self.last_touched_knob);
+                self.oled.draw_four_param_columns(
+                    &cols,
+                    self.mixer_group_page,
+                    4,
+                    self.last_touched_knob,
+                );
             }
             Screen::Tempo => {
                 self.oled.draw_text(0, 0, "TEMPO & CLOCK", true);
@@ -3839,7 +3935,10 @@ impl Tbd16Runtime {
                     0 => [
                         OledParamColumn {
                             label: "Time".into(),
-                            value_text: format!("{}ms", 20 + (self.global_fx.fx1_time * 980) / 4095),
+                            value_text: format!(
+                                "{}ms",
+                                20 + (self.global_fx.fx1_time * 980) / 4095
+                            ),
                             norm: self.global_fx.fx1_time as f32 / 4095.0,
                             graphic: ParamGraphic::DecayCurve,
                             locked: false,
@@ -3869,22 +3968,38 @@ impl Tbd16Runtime {
                     1 => [
                         OledParamColumn {
                             label: "Sync".into(),
-                            value_text: if self.global_fx.fx1_sync { "ON".into() } else { "OFF".into() },
+                            value_text: if self.global_fx.fx1_sync {
+                                "ON".into()
+                            } else {
+                                "OFF".into()
+                            },
                             norm: if self.global_fx.fx1_sync { 1.0 } else { 0.0 },
                             graphic: ParamGraphic::RingDial,
                             locked: self.global_fx.fx1_sync,
                         },
                         OledParamColumn {
                             label: "Frze".into(),
-                            value_text: if self.global_fx.fx1_freeze { "ON".into() } else { "OFF".into() },
+                            value_text: if self.global_fx.fx1_freeze {
+                                "ON".into()
+                            } else {
+                                "OFF".into()
+                            },
                             norm: if self.global_fx.fx1_freeze { 1.0 } else { 0.0 },
                             graphic: ParamGraphic::RingDial,
                             locked: self.global_fx.fx1_freeze,
                         },
                         OledParamColumn {
                             label: "Mode".into(),
-                            value_text: if self.global_fx.fx1_tape_digital { "DIG".into() } else { "TAPE".into() },
-                            norm: if self.global_fx.fx1_tape_digital { 1.0 } else { 0.2 },
+                            value_text: if self.global_fx.fx1_tape_digital {
+                                "DIG".into()
+                            } else {
+                                "TAPE".into()
+                            },
+                            norm: if self.global_fx.fx1_tape_digital {
+                                1.0
+                            } else {
+                                0.2
+                            },
                             graphic: ParamGraphic::SineWave,
                             locked: false,
                         },
@@ -3906,7 +4021,10 @@ impl Tbd16Runtime {
                         },
                         OledParamColumn {
                             label: "FWdt".into(),
-                            value_text: format!("{}%", (self.global_fx.fx1_filter_width * 100) / 4095),
+                            value_text: format!(
+                                "{}%",
+                                (self.global_fx.fx1_filter_width * 100) / 4095
+                            ),
                             norm: self.global_fx.fx1_filter_width as f32 / 4095.0,
                             graphic: ParamGraphic::TriangleFilter,
                             locked: false,
@@ -3973,7 +4091,10 @@ impl Tbd16Runtime {
                     [
                         OledParamColumn {
                             label: "InGn".into(),
-                            value_text: format!("{}%", (self.global_fx.fx2_input_gain * 100) / 4095),
+                            value_text: format!(
+                                "{}%",
+                                (self.global_fx.fx2_input_gain * 100) / 4095
+                            ),
                             norm: self.global_fx.fx2_input_gain as f32 / 4095.0,
                             graphic: ParamGraphic::LevelBar,
                             locked: false,
@@ -4037,7 +4158,10 @@ impl Tbd16Runtime {
                         },
                         OledParamColumn {
                             label: "Thrs".into(),
-                            value_text: format!("{}dB", -80 + (self.global_fx.comp_thresh * 80) / 4095),
+                            value_text: format!(
+                                "{}dB",
+                                -80 + (self.global_fx.comp_thresh * 80) / 4095
+                            ),
                             norm: self.global_fx.comp_thresh as f32 / 4095.0,
                             graphic: ParamGraphic::TriangleFilter,
                             locked: false,
@@ -4061,7 +4185,10 @@ impl Tbd16Runtime {
                         },
                         OledParamColumn {
                             label: "Rel".into(),
-                            value_text: format!("{}ms", 40 + (self.global_fx.comp_rel * 1960) / 4095),
+                            value_text: format!(
+                                "{}ms",
+                                40 + (self.global_fx.comp_rel * 1960) / 4095
+                            ),
                             norm: self.global_fx.comp_rel as f32 / 4095.0,
                             graphic: ParamGraphic::DecayCurve,
                             locked: false,
@@ -4075,8 +4202,12 @@ impl Tbd16Runtime {
                         },
                     ]
                 };
-                self.oled
-                    .draw_four_param_columns(&cols, self.master_page, 2, self.last_touched_knob);
+                self.oled.draw_four_param_columns(
+                    &cols,
+                    self.master_page,
+                    2,
+                    self.last_touched_knob,
+                );
             }
             Screen::PatternSelect => {
                 let hdr = if let Some(q) = self.sequencer.pending_global_pattern {
@@ -4126,14 +4257,13 @@ impl Tbd16Runtime {
                     if sel {
                         self.oled.fill_rect(0, y - 1, 128, 9, true);
                     }
-                    self.oled
-                        .draw_text(3, y, PROJECT_MENU_ITEMS[idx], !sel);
+                    self.oled.draw_text(3, y, PROJECT_MENU_ITEMS[idx], !sel);
                 }
             }
             Screen::SoundPresetBrowser => {
-                let presets = self
-                    .sd_library
-                    .presets_for_machines(&self.sequencer.tracks[self.active_track].available_machines);
+                let presets = self.sd_library.presets_for_machines(
+                    &self.sequencer.tracks[self.active_track].available_machines,
+                );
                 self.oled.draw_text(
                     0,
                     0,
@@ -4180,7 +4310,17 @@ impl Tbd16Runtime {
                         self.oled.fill_rect(0, y - 1, 128, 9, true);
                     }
                     let short: String = kit.name.chars().take(18).collect();
-                    let line = format!("{}{}", if act { "*" } else if sel { ">" } else { " " }, short);
+                    let line = format!(
+                        "{}{}",
+                        if act {
+                            "*"
+                        } else if sel {
+                            ">"
+                        } else {
+                            " "
+                        },
+                        short
+                    );
                     self.oled.draw_text(2, y, &line, !sel);
                 }
             }
@@ -4247,12 +4387,15 @@ impl Tbd16Runtime {
                 let title = format!("CTAG: {}", self.firmware.active_plugin_id);
                 self.oled.draw_text(0, 0, &title, true);
                 self.oled.draw_hline(0, 127, 9, true);
-                let pages = ((self.ctag_active_params.len().max(1) + 3) / 4).max(1);
+                let pages = self.ctag_active_params.len().max(1).div_ceil(4);
                 let patch_info = self
                     .sd_library
                     .plugin_patches
                     .get(&self.firmware.active_plugin_id)
-                    .and_then(|v| v.get(self.ctag_patch_idx).map(|p| (self.ctag_patch_idx + 1, v.len(), p.name.as_str())));
+                    .and_then(|v| {
+                        v.get(self.ctag_patch_idx)
+                            .map(|p| (self.ctag_patch_idx + 1, v.len(), p.name.as_str()))
+                    });
                 let sub_line = if let Some((pi, pn, pname)) = patch_info {
                     let short: String = pname.chars().take(11).collect();
                     format!("P{pi}/{pn} {short}")
@@ -4287,8 +4430,12 @@ impl Tbd16Runtime {
                         }
                     }
                 });
-                self.oled
-                    .draw_four_param_columns(&cols, self.ctag_param_page, pages, self.last_touched_knob);
+                self.oled.draw_four_param_columns(
+                    &cols,
+                    self.ctag_param_page,
+                    pages,
+                    self.last_touched_knob,
+                );
             }
             Screen::FirmwareInfo => {
                 self.oled.draw_text(0, 0, "FIRMWARE INFO", true);
@@ -4297,10 +4444,18 @@ impl Tbd16Runtime {
                     .draw_text(0, 13, &format!("FW: {}", self.firmware.name), true);
                 self.oled
                     .draw_text(0, 23, &format!("VER: {}", self.firmware.version), true);
-                self.oled
-                    .draw_text(0, 33, &format!("DSP: {}", self.firmware.active_plugin_id), true);
-                self.oled
-                    .draw_text(0, 43, &format!("ROM: {}", self.firmware.sample_rom_name), true);
+                self.oled.draw_text(
+                    0,
+                    33,
+                    &format!("DSP: {}", self.firmware.active_plugin_id),
+                    true,
+                );
+                self.oled.draw_text(
+                    0,
+                    43,
+                    &format!("ROM: {}", self.firmware.sample_rom_name),
+                    true,
+                );
                 self.oled.draw_text(0, 54, &self.firmware.notes, true);
             }
         }
@@ -4310,7 +4465,8 @@ impl Tbd16Runtime {
             Overlay::TrackSelect => {
                 self.oled.fill_rect(4, 12, 120, 42, false);
                 self.oled.stroke_rect(4, 12, 120, 42, true);
-                self.oled.draw_text_centered(64, 16, 18, "SELECT TRACK 1-16", true);
+                self.oled
+                    .draw_text_centered(64, 16, 18, "SELECT TRACK 1-16", true);
                 self.oled.draw_text_centered(
                     64,
                     28,
@@ -4319,11 +4475,18 @@ impl Tbd16Runtime {
                         "T{:02} {}{}",
                         self.active_track + 1,
                         tr.name,
-                        if tr.soloed { " [S]" } else if tr.muted { " [M]" } else { "" }
+                        if tr.soloed {
+                            " [S]"
+                        } else if tr.muted {
+                            " [M]"
+                        } else {
+                            ""
+                        }
                     ),
                     true,
                 );
-                self.oled.draw_text_centered(64, 41, 18, "SHF:MUTE HYP:SOLO", true);
+                self.oled
+                    .draw_text_centered(64, 41, 18, "SHF:MUTE HYP:SOLO", true);
             }
             Overlay::StepEditor(step_idx) => {
                 let st = pat.steps.get(step_idx).cloned().unwrap_or_default();
@@ -4332,12 +4495,22 @@ impl Tbd16Runtime {
                 self.oled.draw_text(
                     2,
                     12,
-                    &format!("STEP {:02}  PG {}/2", step_idx + 1, self.step_editor_page + 1),
+                    &format!(
+                        "STEP {:02}  PG {}/2",
+                        step_idx + 1,
+                        self.step_editor_page + 1
+                    ),
                     true,
                 );
                 let cols = if self.step_editor_page == 0 {
-                    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-                    let note_txt = format!("{}{}", names[(st.note % 12) as usize], (st.note as i32 / 12) - 1);
+                    let names = [
+                        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                    ];
+                    let note_txt = format!(
+                        "{}{}",
+                        names[(st.note % 12) as usize],
+                        (st.note as i32 / 12) - 1
+                    );
                     [
                         OledParamColumn {
                             label: "Note".into(),
@@ -4400,8 +4573,12 @@ impl Tbd16Runtime {
                         },
                     ]
                 };
-                self.oled
-                    .draw_four_param_columns(&cols, self.step_editor_page, 2, self.last_touched_knob);
+                self.oled.draw_four_param_columns(
+                    &cols,
+                    self.step_editor_page,
+                    2,
+                    self.last_touched_knob,
+                );
             }
             Overlay::MixerSelect => {
                 self.oled.fill_rect(4, 10, 120, 44, false);
@@ -4420,12 +4597,8 @@ impl Tbd16Runtime {
                 let auto = tr.param_auto.get(&param_idx).copied().unwrap_or_default();
                 self.oled.fill_rect(0, 10, 128, 54, false);
                 self.oled.draw_hline(0, 127, 10, true);
-                self.oled.draw_text(
-                    2,
-                    12,
-                    &format!("AUTO:{} [K{}:OK]", pname, col + 1),
-                    true,
-                );
+                self.oled
+                    .draw_text(2, 12, &format!("AUTO:{} [K{}:OK]", pname, col + 1), true);
                 let cols = [
                     OledParamColumn {
                         label: "Mode".into(),
@@ -4476,9 +4649,11 @@ impl Tbd16Runtime {
                 };
                 self.oled.fill_rect(6, 12, 116, 42, false);
                 self.oled.stroke_rect(6, 12, 116, 42, true);
-                self.oled.draw_text_centered(64, 16, 18, &format!("MIDI CC: {pname}"), true);
+                self.oled
+                    .draw_text_centered(64, 16, 18, &format!("MIDI CC: {pname}"), true);
                 self.oled.draw_text_centered(64, 29, 18, &cc_str, true);
-                self.oled.draw_text_centered(64, 42, 18, "TURN:SET  CLK:OK", true);
+                self.oled
+                    .draw_text_centered(64, 42, 18, "TURN:SET  CLK:OK", true);
             }
             _ => {}
         }
@@ -4504,14 +4679,17 @@ impl Tbd16Runtime {
         }
 
         // Toast banner at bottom
-        if let Some((msg, _)) = &self.toast {
+        if let Some((msg, rem)) = &self.toast {
+            if *rem <= 0.0 {
+                return;
+            }
             self.oled.fill_rect(2, 52, 124, 11, true);
             self.oled.draw_text_centered(64, 54, 20, msg, false);
         }
     }
 }
 
-fn sync_all_tracks_to_engine(
+pub(crate) fn sync_all_tracks_to_engine(
     engine: &mut CtagEngine,
     seq: &Sequencer,
     _defs: &SynthDefinitions,
@@ -4562,19 +4740,19 @@ fn sync_all_tracks_to_engine(
 fn step_to_chromatic_note(step: usize, octave: i8) -> Option<u8> {
     // Steps 2..7 (indices 1..6) = black keys / upper row, steps 9..16 (indices 8..15) = white keys
     let semitone: i32 = match step {
-        8 => 0,  // C
-        1 => 1,  // C#
-        9 => 2,  // D
-        2 => 3,  // D#
-        10 => 4, // E
-        11 => 5, // F
-        4 => 6,  // F#
-        12 => 7, // G
-        5 => 8,  // G#
-        13 => 9, // A
-        6 => 10, // A#
-        14 => 11,// B
-        15 => 12,// C+1
+        8 => 0,   // C
+        1 => 1,   // C#
+        9 => 2,   // D
+        2 => 3,   // D#
+        10 => 4,  // E
+        11 => 5,  // F
+        4 => 6,   // F#
+        12 => 7,  // G
+        5 => 8,   // G#
+        13 => 9,  // A
+        6 => 10,  // A#
+        14 => 11, // B
+        15 => 12, // C+1
         _ => return None,
     };
     let note = 48 + (octave as i32) * 12 + semitone;
@@ -4606,4 +4784,9 @@ fn format_pan(pan: i32) -> String {
     } else {
         format!("R{}", p)
     }
+}
+
+/// Engine parameter value for a Rompler bank/slice index (index * 32, saturating, max 4095).
+fn sample_index_param(idx: u32) -> i32 {
+    idx.saturating_mul(32).min(4095) as i32
 }

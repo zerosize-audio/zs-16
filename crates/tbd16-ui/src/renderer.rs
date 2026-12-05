@@ -6,14 +6,13 @@
 //! - 19 frosted translucent LED lenses (mint-green step LEDs, lavender status LED)
 //! - Glossy jet-black recessed 128x64 monochrome OLED glass
 //!
-//! Designed for BOTH:
-//! 1. One-time static chassis+controls bake -> GPU texture in egui (<0.15ms/frame live!)
-//! 2. Full offscreen PNG rendering (`HardwareSurfaceRenderer::render`) for headless visual checks.
+//! `FastHardwareCanvas` serves both the live editors and headless PNG export
+//! (`crate::render_panel_png`).
 
 use std::collections::HashSet;
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path,
-    PathBuilder, Pixmap, Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
+    Pixmap, Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
 };
 
 use tbd16_core::{ButtonId, HardwareLeds, OledFramebuffer, OLED_H, OLED_W};
@@ -21,8 +20,7 @@ use tbd16_core::{ButtonId, HardwareLeds, OledFramebuffer, OLED_H, OLED_W};
 use crate::geometry::{
     all_step_buttons, step_led_pos, ButtonGeom, ButtonStyle, EncoderGeom, AUX_BUTTONS_MM,
     ENCODERS_MM, FUNC1_LED_MM, FUNC2_LED_MM, OLED_BODY_H_MM, OLED_BODY_W_MM, OLED_CX_MM,
-    OLED_CY_MM, OLED_VIEW_H_MM, OLED_VIEW_W_MM, PANEL_CORNER_MM, PANEL_W_MM, REC_LED_MM,
-    SCREWS_MM,
+    OLED_CY_MM, OLED_VIEW_H_MM, OLED_VIEW_W_MM, PANEL_CORNER_MM, PANEL_W_MM, REC_LED_MM, SCREWS_MM,
 };
 
 /// Minimal crisp 1px perimeter margin so the steel-gray aluminum fills the plugin window cleanly
@@ -65,34 +63,19 @@ impl PanelTransform {
     }
 }
 
-/// Bakes the entire photorealistic static TBD-16 hardware panel (steel-gray anodized aluminum,
-/// silver hex screws, OLED bezel, all 4 knurled encoders + shadows, all 30 unpressed buttons
-/// + shadows + crisp legends, and recessed LED wells) ONCE into a straight RGBA8 pixel buffer
-/// for instant 0ms-per-frame GPU display in egui.
-pub fn bake_static_hardware_rgba(canvas_px: u32) -> Vec<u8> {
-    let xf = PanelTransform::new(canvas_px);
-    let mut pm = bake_chassis_plate(xf);
-
-    // Bake all 30 unpressed tactile buttons + shadows + legends
-    for btn in AUX_BUTTONS_MM.iter() {
-        draw_button(&mut pm, xf, *btn, false, false);
-    }
-    for btn in all_step_buttons().iter() {
-        draw_button(&mut pm, xf, *btn, false, false);
-    }
-
-    // Bake all 4 tall knurled matte-black encoders + deep soft studio shadows
-    for enc in ENCODERS_MM.iter() {
-        draw_knurled_encoder(&mut pm, xf, *enc, 0.0, false, false);
-    }
-
-    pixmap_to_unpremultiplied(&pm)
+/// Everything about the panel that changes from frame to frame.
+pub struct PanelFrame<'a> {
+    pub oled: &'a OledFramebuffer,
+    pub leds: &'a HardwareLeds,
+    pub encoder_angles: &'a [f32; 4],
+    pub pressed_buttons: &'a HashSet<ButtonId>,
+    pub hovered_button: Option<ButtonId>,
+    pub hovered_encoder: Option<usize>,
+    pub pressed_encoder: Option<usize>,
 }
 
-/// Ultra-fast premultiplied-RGBA8 hardware compositor for native CoreGraphics / CALayer rendering.
-/// Bakes the static steel-gray anodized chassis, silver hex screws, OLED bezel, all 4 knurled
-/// encoders + shadows, and all 30 unpressed buttons + shadows ONCE on creation.
-/// Per changed frame: memcpy + OLED + 19 frosted LEDs + only pressed/hovered controls (<0.35ms!).
+/// Panel compositor. The chassis (plate, screws, bezel, LED wells) is baked once; each frame
+/// copies it and draws the OLED, LEDs, buttons and encoders on top.
 pub struct FastHardwareCanvas {
     pub xf: PanelTransform,
     static_base: Pixmap,
@@ -111,147 +94,85 @@ impl FastHardwareCanvas {
         }
     }
 
-    pub fn composite(
-        &mut self,
-        oled: &OledFramebuffer,
-        leds: &HardwareLeds,
-        encoder_angles: &[f32; 4],
-        pressed_buttons: &HashSet<ButtonId>,
-        hovered_button: Option<ButtonId>,
-        hovered_encoder: Option<usize>,
-        pressed_encoder: Option<usize>,
-    ) {
+    pub fn composite(&mut self, f: &PanelFrame) {
         self.frame
             .data_mut()
             .copy_from_slice(self.static_base.data());
 
-        // 1. Crisp 128x64 monochrome OLED pixels
-        draw_oled_pixels(&mut self.frame, self.xf, oled);
+        draw_oled_pixels(&mut self.frame, self.xf, f.oled);
 
-        // 2. All 19 small crisp frosted translucent LEDs with subtle radial bloom
-        draw_led(&mut self.frame, self.xf, FUNC1_LED_MM.0, FUNC1_LED_MM.1, leds.func1_rgb);
-        draw_led(&mut self.frame, self.xf, FUNC2_LED_MM.0, FUNC2_LED_MM.1, leds.func2_rgb);
-        draw_led(&mut self.frame, self.xf, REC_LED_MM.0, REC_LED_MM.1, leds.rec_led_rgb);
-        for i in 0..16 {
+        let leds = f.leds;
+        draw_led(
+            &mut self.frame,
+            self.xf,
+            FUNC1_LED_MM.0,
+            FUNC1_LED_MM.1,
+            leds.func1_rgb,
+        );
+        draw_led(
+            &mut self.frame,
+            self.xf,
+            FUNC2_LED_MM.0,
+            FUNC2_LED_MM.1,
+            leds.func2_rgb,
+        );
+        draw_led(
+            &mut self.frame,
+            self.xf,
+            REC_LED_MM.0,
+            REC_LED_MM.1,
+            leds.rec_led_rgb,
+        );
+        for (i, rgb) in leds.step_rgb.iter().enumerate() {
             let (lx, ly) = step_led_pos(i);
-            draw_led(&mut self.frame, self.xf, lx, ly, leds.step_rgb[i]);
+            draw_led(&mut self.frame, self.xf, lx, ly, *rgb);
         }
 
-        // 3. Draw all 30 tactile buttons cleanly on top of the aluminum plate (zero double-stacked shadows!)
         for btn in AUX_BUTTONS_MM.iter().chain(all_step_buttons().iter()) {
-            let pressed = pressed_buttons.contains(&btn.id);
-            let hovered = hovered_button == Some(btn.id);
+            let pressed = f.pressed_buttons.contains(&btn.id);
+            let hovered = f.hovered_button == Some(btn.id);
             draw_button(&mut self.frame, self.xf, *btn, pressed, hovered);
         }
 
-        // 4. Draw all 4 tall knurled push-encoders live so rotation & push-click depth are always crisp
         for (ei, enc) in ENCODERS_MM.iter().enumerate() {
             draw_knurled_encoder(
                 &mut self.frame,
                 self.xf,
                 *enc,
-                encoder_angles[ei],
-                hovered_encoder == Some(ei),
-                pressed_encoder == Some(ei),
+                f.encoder_angles[ei],
+                f.hovered_encoder == Some(ei),
+                f.pressed_encoder == Some(ei),
             );
         }
     }
 
-    /// Raw premultiplied RGBA8 bytes (matches CGImage kCGImageAlphaPremultipliedLast directly!)
+    /// Premultiplied RGBA8, the layout CGImage's `kCGImageAlphaPremultipliedLast` expects.
     pub fn premultiplied_rgba(&self) -> &[u8] {
         self.frame.data()
     }
-}
 
-/// Offscreen software renderer used for headless PNG screenshot verification
-pub struct HardwareSurfaceRenderer {
-    pub xf: PanelTransform,
-    chassis_base: Pixmap,
-    pub frame: Pixmap,
-}
-
-impl HardwareSurfaceRenderer {
-    pub fn new(canvas_px: u32) -> Self {
-        let xf = PanelTransform::new(canvas_px);
-        let chassis_base = bake_chassis_plate(xf);
-        let frame = chassis_base.clone();
-        Self {
-            xf,
-            chassis_base,
-            frame,
-        }
-    }
-
-    pub fn render(
-        &mut self,
-        oled: &OledFramebuffer,
-        leds: &HardwareLeds,
-        encoder_angles: &[f32; 4],
-        pressed_buttons: &HashSet<ButtonId>,
-        hovered_button: Option<ButtonId>,
-        hovered_encoder: Option<usize>,
-    ) {
+    /// Straight-alpha RGBA8, for egui textures and PNG export.
+    pub fn unpremultiplied_rgba(&self) -> Vec<u8> {
         self.frame
-            .data_mut()
-            .copy_from_slice(self.chassis_base.data());
-
-        draw_oled_pixels(&mut self.frame, self.xf, oled);
-
-        draw_led(&mut self.frame, self.xf, FUNC1_LED_MM.0, FUNC1_LED_MM.1, leds.func1_rgb);
-        draw_led(&mut self.frame, self.xf, FUNC2_LED_MM.0, FUNC2_LED_MM.1, leds.func2_rgb);
-        draw_led(&mut self.frame, self.xf, REC_LED_MM.0, REC_LED_MM.1, leds.rec_led_rgb);
-        for i in 0..16 {
-            let (lx, ly) = step_led_pos(i);
-            draw_led(&mut self.frame, self.xf, lx, ly, leds.step_rgb[i]);
-        }
-
-        for btn in AUX_BUTTONS_MM.iter() {
-            let pressed = pressed_buttons.contains(&btn.id);
-            let hovered = hovered_button == Some(btn.id);
-            draw_button(&mut self.frame, self.xf, *btn, pressed, hovered);
-        }
-        for btn in all_step_buttons().iter() {
-            let pressed = pressed_buttons.contains(&btn.id);
-            let hovered = hovered_button == Some(btn.id);
-            draw_button(&mut self.frame, self.xf, *btn, pressed, hovered);
-        }
-
-        for (i, enc) in ENCODERS_MM.iter().enumerate() {
-            draw_knurled_encoder(
-                &mut self.frame,
-                self.xf,
-                *enc,
-                encoder_angles[i],
-                hovered_encoder == Some(i),
-                false,
-            );
-        }
+            .pixels()
+            .iter()
+            .flat_map(|p| {
+                let c = p.demultiply();
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            })
+            .collect()
     }
 
     pub fn save_png(&self, path: &std::path::Path) -> Result<(), String> {
-        let rgba = pixmap_to_unpremultiplied(&self.frame);
-        let img = image::RgbaImage::from_raw(self.xf.canvas_px, self.xf.canvas_px, rgba)
-            .ok_or_else(|| "Failed to construct RGBA image".to_string())?;
-        img.save(path).map_err(|e| format!("Failed to save PNG: {e}"))
+        let img = image::RgbaImage::from_raw(
+            self.xf.canvas_px,
+            self.xf.canvas_px,
+            self.unpremultiplied_rgba(),
+        )
+        .ok_or_else(|| "Failed to construct RGBA image".to_string())?;
+        img.save(path)
+            .map_err(|e| format!("Failed to save PNG: {e}"))
     }
-}
-
-fn pixmap_to_unpremultiplied(pm: &Pixmap) -> Vec<u8> {
-    let src = pm.data();
-    let mut out = vec![0u8; src.len()];
-    for (c_in, c_out) in src.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        let a = c_in[3];
-        if a == 255 || a == 0 {
-            c_out.copy_from_slice(c_in);
-        } else {
-            let af = a as f32 / 255.0;
-            c_out[0] = ((c_in[0] as f32 / af).min(255.0)) as u8;
-            c_out[1] = ((c_in[1] as f32 / af).min(255.0)) as u8;
-            c_out[2] = ((c_in[2] as f32 / af).min(255.0)) as u8;
-            c_out[3] = a;
-        }
-    }
-    out
 }
 
 fn bake_chassis_plate(xf: PanelTransform) -> Pixmap {
@@ -269,8 +190,10 @@ fn bake_chassis_plate(xf: PanelTransform) -> Pixmap {
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = bg_grad;
+        let p = Paint {
+            shader: bg_grad,
+            ..Paint::default()
+        };
         if let Some(r) = Rect::from_xywh(0.0, 0.0, s, s) {
             pm.fill_rect(r, &p, Transform::identity(), None);
         }
@@ -296,7 +219,13 @@ fn bake_chassis_plate(xf: PanelTransform) -> Pixmap {
             pw + spread * 0.7,
             pr + spread * 0.2,
         ) {
-            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -306,17 +235,25 @@ fn bake_chassis_plate(xf: PanelTransform) -> Pixmap {
             Point::from_xy(px, py),
             Point::from_xy(px + pw * 0.82, py + pw * 0.95),
             vec![
-                GradientStop::new(0.0, Color::from_rgba8(158, 166, 170, 255)),  // bright cool silver-steel top-left
+                GradientStop::new(0.0, Color::from_rgba8(158, 166, 170, 255)), // bright cool silver-steel top-left
                 GradientStop::new(0.46, Color::from_rgba8(147, 155, 159, 255)), // mid anodized bead-blasted aluminum
-                GradientStop::new(1.0, Color::from_rgba8(134, 142, 146, 255)),  // soft studio falloff bottom-right
+                GradientStop::new(1.0, Color::from_rgba8(134, 142, 146, 255)), // soft studio falloff bottom-right
             ],
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let mut paint = Paint::default();
-            paint.shader = grad;
-            paint.anti_alias = true;
-            pm.fill_path(&panel_path, &paint, FillRule::Winding, Transform::identity(), None);
+            let paint = Paint {
+                shader: grad,
+                anti_alias: true,
+                ..Paint::default()
+            };
+            pm.fill_path(
+                &panel_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
 
         // Procedurally generated multi-scale glass-bead-blasted anodized aluminum texture
@@ -324,12 +261,20 @@ fn bake_chassis_plate(xf: PanelTransform) -> Pixmap {
         apply_beadblast_grain(&mut pm, px as u32, py as u32, pw as u32, pw as u32);
 
         // Crisp precision machined aluminum edge chamfer
-        let mut rim_stroke = Stroke::default();
-        rim_stroke.width = (xf.px_per_mm * 0.22).max(1.1);
+        let rim_stroke = Stroke {
+            width: (xf.px_per_mm * 0.22).max(1.1),
+            ..Stroke::default()
+        };
         let mut border = Paint::default();
         border.set_color_rgba8(68, 74, 79, 215);
         border.anti_alias = true;
-        pm.stroke_path(&panel_path, &border, &rim_stroke, Transform::identity(), None);
+        pm.stroke_path(
+            &panel_path,
+            &border,
+            &rim_stroke,
+            Transform::identity(),
+            None,
+        );
 
         // Fine specular highlight along top & left milled edges
         let mut hi_pb = PathBuilder::new();
@@ -339,8 +284,10 @@ fn bake_chassis_plate(xf: PanelTransform) -> Pixmap {
         if let Some(hi_path) = hi_pb.finish() {
             let mut hi = Paint::default();
             hi.set_color_rgba8(208, 215, 220, 170);
-            let mut st = Stroke::default();
-            st.width = (xf.px_per_mm * 0.18).max(1.0);
+            let st = Stroke {
+                width: (xf.px_per_mm * 0.18).max(1.0),
+                ..Stroke::default()
+            };
             pm.stroke_path(&hi_path, &hi, &st, Transform::identity(), None);
         }
     }
@@ -477,9 +424,11 @@ fn draw_corner_screw(pm: &mut Pixmap, xf: PanelTransform, cx_mm: f32, cy_mm: f32
         ) else {
             return;
         };
-        let mut p = Paint::default();
-        p.shader = shader;
-        p.anti_alias = true;
+        let p = Paint {
+            shader,
+            anti_alias: true,
+            ..Paint::default()
+        };
         pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
     };
 
@@ -531,9 +480,11 @@ fn draw_corner_screw(pm: &mut Pixmap, xf: PanelTransform, cx_mm: f32, cy_mm: f32
             Transform::identity(),
         ),
     ) {
-        let mut p = Paint::default();
-        p.shader = shader;
-        p.anti_alias = true;
+        let p = Paint {
+            shader,
+            anti_alias: true,
+            ..Paint::default()
+        };
         pm.fill_path(&hex, &p, FillRule::Winding, Transform::identity(), None);
     }
 }
@@ -557,9 +508,11 @@ fn draw_oled_bezel(pm: &mut Pixmap, xf: PanelTransform) {
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = lip_grad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: lip_grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(path) = rounded_rect_path(
             bx - xf.mm(0.6),
             by - xf.mm(0.6),
@@ -583,9 +536,11 @@ fn draw_oled_bezel(pm: &mut Pixmap, xf: PanelTransform) {
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = glass_grad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: glass_grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(path) = rounded_rect_path(bx, by, bw, bh, br * 0.65) {
             pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
         }
@@ -670,9 +625,11 @@ fn draw_led_well(pm: &mut Pixmap, xf: PanelTransform, cx_mm: f32, cy_mm: f32) {
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = grad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(c) = circle_path(cx, cy, r) {
             pm.fill_path(&c, &p, FillRule::Winding, Transform::identity(), None);
         }
@@ -701,9 +658,11 @@ fn draw_led(pm: &mut Pixmap, xf: PanelTransform, cx_mm: f32, cy_mm: f32, rgb: [u
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let mut p = Paint::default();
-            p.shader = halo;
-            p.anti_alias = true;
+            let p = Paint {
+                shader: halo,
+                anti_alias: true,
+                ..Paint::default()
+            };
             if let Some(c) = circle_path(cx, cy, halo_r) {
                 pm.fill_path(&c, &p, FillRule::Winding, Transform::identity(), None);
             }
@@ -711,9 +670,15 @@ fn draw_led(pm: &mut Pixmap, xf: PanelTransform, cx_mm: f32, cy_mm: f32, rgb: [u
     }
 
     // Translucent frosted domed LED lens matching the actual hardware photo
-    let core_r = (rgb[0] as u16 + ((255 - rgb[0]) as f32 * if is_bright { 0.5 } else { 0.12 }) as u16).min(255) as u8;
-    let core_g = (rgb[1] as u16 + ((255 - rgb[1]) as f32 * if is_bright { 0.5 } else { 0.12 }) as u16).min(255) as u8;
-    let core_b = (rgb[2] as u16 + ((255 - rgb[2]) as f32 * if is_bright { 0.5 } else { 0.12 }) as u16).min(255) as u8;
+    let core_r = (rgb[0] as u16
+        + ((255 - rgb[0]) as f32 * if is_bright { 0.5 } else { 0.12 }) as u16)
+        .min(255) as u8;
+    let core_g = (rgb[1] as u16
+        + ((255 - rgb[1]) as f32 * if is_bright { 0.5 } else { 0.12 }) as u16)
+        .min(255) as u8;
+    let core_b = (rgb[2] as u16
+        + ((255 - rgb[2]) as f32 * if is_bright { 0.5 } else { 0.12 }) as u16)
+        .min(255) as u8;
 
     if let Some(grad) = RadialGradient::new(
         Point::from_xy(cx - r * 0.2, cy - r * 0.25),
@@ -735,22 +700,18 @@ fn draw_led(pm: &mut Pixmap, xf: PanelTransform, cx_mm: f32, cy_mm: f32, rgb: [u
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = grad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(c) = circle_path(cx, cy, r) {
             pm.fill_path(&c, &p, FillRule::Winding, Transform::identity(), None);
         }
     }
 }
 
-fn draw_button(
-    pm: &mut Pixmap,
-    xf: PanelTransform,
-    btn: ButtonGeom,
-    pressed: bool,
-    hovered: bool,
-) {
+fn draw_button(pm: &mut Pixmap, xf: PanelTransform, btn: ButtonGeom, pressed: bool, hovered: bool) {
     let base_cx = xf.mm_x(btn.x);
     let base_cy = xf.mm_y(btn.y);
     let press_shift = if pressed { xf.mm(0.24) } else { 0.0 };
@@ -768,16 +729,24 @@ fn draw_button(
         shadow_r,
         vec![
             GradientStop::new(0.0, Color::from_rgba8(8, 10, 12, shadow_alpha)),
-            GradientStop::new(0.68, Color::from_rgba8(8, 10, 12, (shadow_alpha as f32 * 0.45) as u8)),
-            GradientStop::new(0.88, Color::from_rgba8(8, 10, 12, (shadow_alpha as f32 * 0.12) as u8)),
+            GradientStop::new(
+                0.68,
+                Color::from_rgba8(8, 10, 12, (shadow_alpha as f32 * 0.45) as u8),
+            ),
+            GradientStop::new(
+                0.88,
+                Color::from_rgba8(8, 10, 12, (shadow_alpha as f32 * 0.12) as u8),
+            ),
             GradientStop::new(1.0, Color::from_rgba8(8, 10, 12, 0)),
         ],
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = sgrad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: sgrad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(c) = circle_path(base_cx, base_cy + shadow_y, shadow_r) {
             pm.fill_path(&c, &p, FillRule::Winding, Transform::identity(), None);
         }
@@ -795,9 +764,11 @@ fn draw_button(
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = hole_grad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: hole_grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(c) = circle_path(base_cx, base_cy, r * 1.055) {
             pm.fill_path(&c, &p, FillRule::Winding, Transform::identity(), None);
         }
@@ -848,9 +819,11 @@ fn draw_button(
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = cap_grad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: cap_grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(c) = circle_path(cx, cy, r * 0.96) {
             pm.fill_path(&c, &p, FillRule::Winding, Transform::identity(), None);
         }
@@ -868,11 +841,15 @@ fn draw_button(
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = rim_grad;
-        p.anti_alias = true;
-        let mut st = Stroke::default();
-        st.width = (xf.px_per_mm * 0.22).max(1.0);
+        let p = Paint {
+            shader: rim_grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        let st = Stroke {
+            width: (xf.px_per_mm * 0.22).max(1.0),
+            ..Stroke::default()
+        };
         if let Some(c) = circle_path(cx, cy, r * 0.92) {
             pm.stroke_path(&c, &p, &st, Transform::identity(), None);
         }
@@ -893,10 +870,12 @@ fn draw_button_legend(
     white.set_color_rgba8(240, 242, 245, 245);
     white.anti_alias = true;
 
-    let mut stroke = Stroke::default();
-    stroke.width = (xf.px_per_mm * 0.42).max(1.5);
-    stroke.line_cap = LineCap::Round;
-    stroke.line_join = LineJoin::Round;
+    let stroke = Stroke {
+        width: (xf.px_per_mm * 0.42).max(1.5),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
 
     match style {
         ButtonStyle::DarkRecDot => {
@@ -915,7 +894,13 @@ fn draw_button_legend(
             pb.line_to(cx - s * 0.6, cy + s * 0.85);
             pb.close();
             if let Some(path) = pb.finish() {
-                pm.fill_path(&path, &white, FillRule::Winding, Transform::identity(), None);
+                pm.fill_path(
+                    &path,
+                    &white,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
             }
         }
         ButtonStyle::DarkArrowUp => {
@@ -960,9 +945,11 @@ fn draw_button_legend(
         }
         ButtonStyle::StepBeatDash => {
             let w = r * 0.46;
-            let mut dash_st = Stroke::default();
-            dash_st.width = (xf.px_per_mm * 0.26).max(1.1);
-            dash_st.line_cap = LineCap::Butt;
+            let dash_st = Stroke {
+                width: (xf.px_per_mm * 0.26).max(1.1),
+                line_cap: LineCap::Butt,
+                ..Stroke::default()
+            };
             let mut pb = PathBuilder::new();
             pb.move_to(cx - w, cy);
             pb.line_to(cx + w, cy);
@@ -1050,16 +1037,24 @@ fn draw_knurled_encoder(
         amb_r,
         vec![
             GradientStop::new(0.0, Color::from_rgba8(6, 8, 10, amb_alpha)),
-            GradientStop::new(0.62, Color::from_rgba8(6, 8, 10, (amb_alpha as f32 * 0.55) as u8)),
-            GradientStop::new(0.84, Color::from_rgba8(6, 8, 10, (amb_alpha as f32 * 0.16) as u8)),
+            GradientStop::new(
+                0.62,
+                Color::from_rgba8(6, 8, 10, (amb_alpha as f32 * 0.55) as u8),
+            ),
+            GradientStop::new(
+                0.84,
+                Color::from_rgba8(6, 8, 10, (amb_alpha as f32 * 0.16) as u8),
+            ),
             GradientStop::new(1.0, Color::from_rgba8(6, 8, 10, 0)),
         ],
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = amb_grad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: amb_grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(c) = circle_path(base_cx, base_cy + amb_y, amb_r) {
             pm.fill_path(&c, &p, FillRule::Winding, Transform::identity(), None);
         }
@@ -1080,9 +1075,11 @@ fn draw_knurled_encoder(
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = ao_grad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: ao_grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(c) = circle_path(base_cx, base_cy + ao_y, ao_r) {
             pm.fill_path(&c, &p, FillRule::Winding, Transform::identity(), None);
         }
@@ -1117,10 +1114,18 @@ fn draw_knurled_encoder(
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let mut p = Paint::default();
-            p.shader = kgrad;
-            p.anti_alias = true;
-            pm.fill_path(&knurl_path, &p, FillRule::Winding, Transform::identity(), None);
+            let p = Paint {
+                shader: kgrad,
+                anti_alias: true,
+                ..Paint::default()
+            };
+            pm.fill_path(
+                &knurl_path,
+                &p,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -1131,16 +1136,27 @@ fn draw_knurled_encoder(
         Point::from_xy(cx, cy),
         r * 1.12,
         vec![
-            GradientStop::new(0.0, Color::from_rgba8(44 + boost, 46 + boost, 49 + boost, 255)),
-            GradientStop::new(0.55, Color::from_rgba8(28 + boost, 30 + boost, 32 + boost, 255)),
-            GradientStop::new(1.0, Color::from_rgba8(16 + boost, 17 + boost, 19 + boost, 255)),
+            GradientStop::new(
+                0.0,
+                Color::from_rgba8(44 + boost, 46 + boost, 49 + boost, 255),
+            ),
+            GradientStop::new(
+                0.55,
+                Color::from_rgba8(28 + boost, 30 + boost, 32 + boost, 255),
+            ),
+            GradientStop::new(
+                1.0,
+                Color::from_rgba8(16 + boost, 17 + boost, 19 + boost, 255),
+            ),
         ],
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = top_grad;
-        p.anti_alias = true;
+        let p = Paint {
+            shader: top_grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if let Some(c) = circle_path(cx, cy, r * 0.91) {
             pm.fill_path(&c, &p, FillRule::Winding, Transform::identity(), None);
         }
@@ -1158,11 +1174,15 @@ fn draw_knurled_encoder(
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut p = Paint::default();
-        p.shader = rim_grad;
-        p.anti_alias = true;
-        let mut st = Stroke::default();
-        st.width = (xf.px_per_mm * 0.24).max(1.1);
+        let p = Paint {
+            shader: rim_grad,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        let st = Stroke {
+            width: (xf.px_per_mm * 0.24).max(1.1),
+            ..Stroke::default()
+        };
         if let Some(c) = circle_path(cx, cy, r * 0.90) {
             pm.stroke_path(&c, &p, &st, Transform::identity(), None);
         }

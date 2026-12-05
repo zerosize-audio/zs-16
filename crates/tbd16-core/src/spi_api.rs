@@ -60,10 +60,12 @@ pub fn execute_spi_command(
             Ok(()) => SpiResponse::Ok(plugin_id),
             Err(e) => SpiResponse::Err(e),
         },
-        SpiRequest::SetPluginParam { param_id, value } => match engine.set_param(&param_id, value) {
-            Ok(()) => SpiResponse::Ok("OK".to_string()),
-            Err(e) => SpiResponse::Err(e),
-        },
+        SpiRequest::SetPluginParam { param_id, value } => {
+            match engine.set_param(&param_id, value) {
+                Ok(()) => SpiResponse::Ok("OK".to_string()),
+                Err(e) => SpiResponse::Err(e),
+            }
+        }
         SpiRequest::GetPresets => SpiResponse::Ok(engine.get_presets_json()),
         SpiRequest::LoadPreset { preset_id } => match engine.load_preset(preset_id) {
             Ok(()) => SpiResponse::Ok("OK".to_string()),

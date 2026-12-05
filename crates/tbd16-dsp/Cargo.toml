@@ -3,7 +3,7 @@ name = "tbd16-dsp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Safe Rust FFI bridge to the native dadamachines/ctag-tbd C++ DSP engine (GrooveBoxRack + 57 CTAG sound processors)"
+description = "Safe Rust FFI bridge to the native dadamachines/ctag-tbd C++ DSP engine (GrooveBoxRack + the other CTAG sound processors)"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

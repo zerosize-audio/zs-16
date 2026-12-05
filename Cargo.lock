@@ -3211,8 +3211,6 @@ dependencies = [
  "nih_plug",
  "nih_plug_egui",
  "parking_lot",
- "serde",
- "serde_json",
  "tbd16-core",
  "tbd16-dsp",
  "tbd16-ui",

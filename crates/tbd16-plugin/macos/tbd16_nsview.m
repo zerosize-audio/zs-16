@@ -1,9 +1,17 @@
-// Native macOS AppKit + CoreAnimation (CALayer/CGImage) plugin view for ZS-16.
-// Uses ZERO OpenGL — 100% safe inside OpenGL hosts like VCV Rack Pro (never corrupts GL context/fonts).
+// AppKit view for the ZS-16 editor. It shows the panel as a CALayer image (no OpenGL, so it
+// can't disturb the GL context of hosts such as VCV Rack) and forwards input to Rust
+// (src/macos_editor.rs) through Tbd16ViewCallbacks.
+//
+// The host may destroy the view while one of its methods is still running: a file dialog or a
+// context menu spins the run loop. Under ARC `self` is not retained inside a method, so every
+// entry point takes a strong reference with KEEP_SELF_ALIVE first.
 
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #include <stdint.h>
+
+#define KEEP_SELF_ALIVE \
+    __attribute__((objc_precise_lifetime, unused)) Tbd16HostView *keepAlive_ = self
 
 typedef struct Tbd16ViewCallbacks {
     void *user_data;
@@ -49,10 +57,10 @@ typedef struct Tbd16ViewCallbacks {
 
         [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
 
-        // Render initial frame synchronously before first display so window NEVER flashes blank
+        // Draw the first frame now so the window never shows blank.
         [self presentFrameIfNeeded];
 
-        // 30 Hz refresh timer in common modes (runs smoothly even during menu/scroll tracking)
+        // 30 Hz redraw, in common modes so it keeps running during menu and scroll tracking.
         __weak Tbd16HostView *weakSelf = self;
         _timer = [NSTimer timerWithTimeInterval:(1.0 / 30.0) repeats:YES block:^(NSTimer * _Nonnull t) {
             (void)t;
@@ -121,6 +129,7 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)presentFrameIfNeeded {
+    KEEP_SELF_ALIVE;
     if (!_cb.user_data || !_cb.on_tick) return;
 
     const uint8_t *rgba = NULL;
@@ -159,6 +168,7 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)mouseMoved:(NSEvent *)event {
+    KEEP_SELF_ALIVE;
     if (!_cb.user_data || !_cb.on_mouse_move) return;
     float nx = 0, ny = 0;
     [self normalizedPoint:event outX:&nx outY:&ny];
@@ -175,6 +185,7 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)mouseDown:(NSEvent *)event {
+    KEEP_SELF_ALIVE;
     [self.window makeFirstResponder:self];
     [self syncModifiersFromEvent:event];
     if (!_cb.user_data || !_cb.on_mouse_down) return;
@@ -185,6 +196,7 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)mouseDragged:(NSEvent *)event {
+    KEEP_SELF_ALIVE;
     if (!_cb.user_data || !_cb.on_mouse_drag) return;
     float nx = 0, ny = 0;
     [self normalizedPoint:event outX:&nx outY:&ny];
@@ -193,6 +205,7 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)mouseUp:(NSEvent *)event {
+    KEEP_SELF_ALIVE;
     (void)event;
     if (!_cb.user_data || !_cb.on_mouse_up) return;
     _cb.on_mouse_up(_cb.user_data);
@@ -200,6 +213,7 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)scrollWheel:(NSEvent *)event {
+    KEEP_SELF_ALIVE;
     [self syncModifiersFromEvent:event];
     if (!_cb.user_data || !_cb.on_scroll) return;
     float nx = 0, ny = 0;
@@ -213,16 +227,17 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
+    KEEP_SELF_ALIVE;
     if (!_cb.user_data || !_cb.on_menu_action) return;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"ZS-16"];
 
     NSMenuItem *i7 = [[NSMenuItem alloc] initWithTitle:@"Browse Sound Presets (Shift+X)" action:@selector(onMenuItem:) keyEquivalent:@""];
     i7.tag = 7; i7.target = self; [menu addItem:i7];
 
-    NSMenuItem *i8 = [[NSMenuItem alloc] initWithTitle:@"Browse SD Card Kits (Shift+Y)" action:@selector(onMenuItem:) keyEquivalent:@""];
+    NSMenuItem *i8 = [[NSMenuItem alloc] initWithTitle:@"Browse Track Kits (Shift+Y)" action:@selector(onMenuItem:) keyEquivalent:@""];
     i8.tag = 8; i8.target = self; [menu addItem:i8];
 
-    NSMenuItem *i9 = [[NSMenuItem alloc] initWithTitle:@"Browse Bundled SD Samples (158 WAVs)" action:@selector(onMenuItem:) keyEquivalent:@""];
+    NSMenuItem *i9 = [[NSMenuItem alloc] initWithTitle:@"Browse SD Card Samples" action:@selector(onMenuItem:) keyEquivalent:@""];
     i9.tag = 9; i9.target = self; [menu addItem:i9];
 
     [menu addItem:[NSMenuItem separatorItem]];
@@ -255,7 +270,7 @@ typedef struct Tbd16ViewCallbacks {
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *i4 = [[NSMenuItem alloc] initWithTitle:@"Open CTAG Plugin Browser (57 Plugins)" action:@selector(onMenuItem:) keyEquivalent:@""];
+    NSMenuItem *i4 = [[NSMenuItem alloc] initWithTitle:@"Open CTAG Plugin Browser" action:@selector(onMenuItem:) keyEquivalent:@""];
     i4.tag = 4; i4.target = self; [menu addItem:i4];
 
     NSMenuItem *i5 = [[NSMenuItem alloc] initWithTitle:@"Reset to Default Groovebox" action:@selector(onMenuItem:) keyEquivalent:@""];
@@ -265,24 +280,27 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)onMenuItem:(NSMenuItem *)sender {
+    KEEP_SELF_ALIVE;
     if (!_cb.user_data || !_cb.on_menu_action) return;
     _cb.on_menu_action(_cb.user_data, (int32_t)sender.tag);
     [self presentFrameIfNeeded];
 }
 
 - (void)flagsChanged:(NSEvent *)event {
+    KEEP_SELF_ALIVE;
     [self syncModifiersFromEvent:event];
     [self presentFrameIfNeeded];
 }
 
 - (void)keyDown:(NSEvent *)event {
+    KEEP_SELF_ALIVE;
     if (!_cb.user_data || !_cb.on_key) {
         [super keyDown:event];
         return;
     }
     [self syncModifiersFromEvent:event];
     uint16_t kc = event.keyCode;
-    // Allow key repeat only for D-pad navigation arrows (123..126)
+    // Key repeat only for the arrow keys (D-pad), 123-126.
     if (event.isARepeat && (kc < 123 || kc > 126)) {
         return;
     }
@@ -291,6 +309,7 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)keyUp:(NSEvent *)event {
+    KEEP_SELF_ALIVE;
     if (!_cb.user_data || !_cb.on_key) {
         [super keyUp:event];
         return;
@@ -306,6 +325,7 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    KEEP_SELF_ALIVE;
     if (!_cb.user_data || !_cb.on_file_drop) return NO;
     NSPasteboard *pb = [sender draggingPasteboard];
     NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
@@ -321,8 +341,12 @@ typedef struct Tbd16ViewCallbacks {
 @end
 
 void *tbd16_macos_view_create(void *parent_nsview, uint32_t width, uint32_t height, Tbd16ViewCallbacks cb) {
-    NSView *parent = (__bridge NSView *)parent_nsview;
-    if (!parent) return NULL;
+    id candidate = (__bridge id)parent_nsview;
+    if (![candidate isKindOfClass:[NSView class]]) {
+        NSLog(@"ZS-16: host parent %p is not an NSView; no editor view created", parent_nsview);
+        return NULL;
+    }
+    NSView *parent = candidate;
 
     NSRect frame = NSMakeRect(0, 0, (CGFloat)width, (CGFloat)height);
     Tbd16HostView *view = [[Tbd16HostView alloc] initWithFrame:frame callbacks:cb];

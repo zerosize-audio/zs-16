@@ -1,22 +1,39 @@
-#[cfg(target_os = "macos")]
-mod macos_editor;
+//! nih-plug wrapper: VST3, CLAP, AUv2 (macOS, via clap-wrapper) and the standalone app.
+//!
+//! Threading model: one `Tbd16Runtime` behind a mutex, shared by the audio thread, the editor
+//! and nih-plug's background task thread. The editor holds the lock only for in-memory work
+//! (see `editor_common`). `process()` waits for it at most a quarter of a block and outputs
+//! silence if it can't get it, so a long editor operation drops a block instead of stalling the
+//! host. Host state save/restore goes through `RuntimeState`, off the audio thread.
+
+mod editor_common;
 #[cfg(not(target_os = "macos"))]
 mod egui_editor;
+#[cfg(target_os = "macos")]
+mod macos_editor;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 
+use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
 use parking_lot::Mutex;
 
-use tbd16_core::{Tbd16Runtime, Tbd16Snapshot};
+use tbd16_core::{PendingRecording, Tbd16Runtime, TimedMidi};
+use tbd16_dsp::{CTAG_BLOCK_FRAMES, CTAG_NATIVE_SAMPLE_RATE};
+
+/// Incoming MIDI events held for one block (and carried into the next if a block is skipped).
+const MIDI_QUEUE_CAPACITY: usize = 1024;
 
 pub struct Tbd16Plugin {
     params: Arc<Tbd16Params>,
     runtime: Arc<Mutex<Tbd16Runtime>>,
     sample_rate: f32,
     has_audio_input: bool,
-    midi_in_buf: Vec<u8>,
+    midi_in: Vec<TimedMidi>,
+    /// Set by `reset()` when the editor held the lock; applied at the start of the next block.
+    pending_reset: bool,
     last_host_playing: bool,
     last_master_gain: f32,
     last_delay_wet: f32,
@@ -28,7 +45,7 @@ pub struct Tbd16Plugin {
 #[derive(Params)]
 pub struct Tbd16Params {
     #[persist = "tbd16-snapshot-json"]
-    saved_state: Arc<Mutex<String>>,
+    state: RuntimeState,
 
     #[id = "master_gain"]
     pub master_gain: FloatParam,
@@ -49,53 +66,67 @@ pub struct Tbd16Params {
     pub midi_out_all: BoolParam,
 }
 
-impl Default for Tbd16Params {
-    fn default() -> Self {
+/// The whole runtime (patterns, kit, mixer, screen) as one persisted JSON string. Saving takes a
+/// fresh snapshot, so the host always stores the current state whether or not the editor was
+/// ever opened; loading restores it. nih-plug calls both from the host's main thread.
+struct RuntimeState(Arc<Mutex<Tbd16Runtime>>);
+
+impl<'a> PersistentField<'a, String> for RuntimeState {
+    fn set(&self, json: String) {
+        if let Err(err) = self.0.lock().restore_snapshot_json(&json) {
+            nih_warn!("Ignoring saved state: {err}");
+        }
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&String) -> R,
+    {
+        let json = self.0.lock().snapshot_json();
+        f(&json)
+    }
+}
+
+fn percent_param(name: &str, default: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
+        .with_unit("%")
+        .with_value_to_string(formatters::v2s_f32_percentage(0))
+}
+
+impl Tbd16Params {
+    fn new(runtime: Arc<Mutex<Tbd16Runtime>>) -> Self {
         Self {
-            saved_state: Arc::new(Mutex::new(String::new())),
-            master_gain: FloatParam::new(
-                "Master Level",
-                0.5,
-                FloatRange::Linear { min: 0.0, max: 1.0 },
-            )
-            .with_unit("%")
-            .with_value_to_string(formatters::v2s_f32_percentage(0)),
-            delay_wet: FloatParam::new(
-                "FX1 Delay",
-                0.37,
-                FloatRange::Linear { min: 0.0, max: 1.0 },
-            )
-            .with_unit("%")
-            .with_value_to_string(formatters::v2s_f32_percentage(0)),
-            reverb_wet: FloatParam::new(
-                "FX2 Reverb",
-                0.49,
-                FloatRange::Linear { min: 0.0, max: 1.0 },
-            )
-            .with_unit("%")
-            .with_value_to_string(formatters::v2s_f32_percentage(0)),
-            master_drive: FloatParam::new(
-                "Master Drive",
-                0.0,
-                FloatRange::Linear { min: 0.0, max: 1.0 },
-            )
-            .with_unit("%")
-            .with_value_to_string(formatters::v2s_f32_percentage(0)),
+            state: RuntimeState(runtime),
+            master_gain: percent_param("Master Level", 0.5),
+            delay_wet: percent_param("FX1 Delay", 0.37),
+            reverb_wet: percent_param("FX2 Reverb", 0.49),
+            master_drive: percent_param("Master Drive", 0.0),
             host_sync: BoolParam::new("DAW Transport Sync", true),
             midi_out_all: BoolParam::new("MIDI Out All Tracks", false),
         }
     }
 }
 
+/// Work the audio thread hands to nih-plug's background thread.
+pub enum Task {
+    /// The input-sampling buffer filled up; resample it and write the WAV.
+    FinalizeRecording(PendingRecording),
+}
+
 impl Default for Tbd16Plugin {
     fn default() -> Self {
-        let rt = Tbd16Runtime::new().expect("Failed to initialize the ctag-tbd runtime");
+        // `Tbd16Runtime::new` fails only when the DSP engine itself can't be created (its memory
+        // arena couldn't be allocated). Missing sample assets are reported on the OLED instead.
+        // nih-plug constructs plugins through `Default`, so there is no error path to the host.
+        let runtime = Tbd16Runtime::new().expect("create the DSP engine");
+        let runtime = Arc::new(Mutex::new(runtime));
         Self {
-            params: Arc::new(Tbd16Params::default()),
-            runtime: Arc::new(Mutex::new(rt)),
+            params: Arc::new(Tbd16Params::new(runtime.clone())),
+            runtime,
             sample_rate: 44_100.0,
             has_audio_input: false,
-            midi_in_buf: Vec::with_capacity(256),
+            midi_in: Vec::with_capacity(MIDI_QUEUE_CAPACITY),
+            pending_reset: false,
             last_host_playing: false,
             last_master_gain: 0.5,
             last_delay_wet: 0.37,
@@ -113,9 +144,8 @@ impl Plugin for Tbd16Plugin {
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    // Clean 2-in / 2-out stereo layout so every VST3 host (VCV Rack HOST & HOST-FX, Ableton,
-    // Logic, Reaper) succeeds on setBusArrangements(kResultOk). Input buffers are automatically
-    // zeroed whenever Track 16 (Input) is muted in GrooveBoxRack so host clock/noise never leaks!
+    // Stereo in/out plus an output-only layout for instrument tracks. Input audio only reaches
+    // the engine when track 16 (audio input) is unmuted, or a CTAG effect plugin is loaded.
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
         AudioIOLayout {
             main_input_channels: NonZeroU32::new(2),
@@ -134,10 +164,17 @@ impl Plugin for Tbd16Plugin {
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
     type SysExMessage = ();
-    type BackgroundTask = ();
+    type BackgroundTask = Task;
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
+    }
+
+    fn task_executor(&mut self) -> TaskExecutor<Self> {
+        let runtime = self.runtime.clone();
+        Box::new(move |task| match task {
+            Task::FinalizeRecording(rec) => editor_common::finalize_recording(&runtime, rec),
+        })
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
@@ -145,15 +182,11 @@ impl Plugin for Tbd16Plugin {
         {
             Some(Box::new(macos_editor::MacosTbd16Editor::new(
                 self.runtime.clone(),
-                self.params.saved_state.clone(),
             )))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            egui_editor::create_cross_platform_editor(
-                self.runtime.clone(),
-                self.params.saved_state.clone(),
-            )
+            egui_editor::create_cross_platform_editor(self.runtime.clone())
         }
     }
 
@@ -161,24 +194,25 @@ impl Plugin for Tbd16Plugin {
         &mut self,
         audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        _context: &mut impl InitContext<Self>,
+        context: &mut impl InitContext<Self>,
     ) -> bool {
+        // Saved state is restored by `RuntimeState::set`, not here: hosts call `initialize` again
+        // on sample-rate or buffer-size changes, and restoring then would roll back live edits.
         self.sample_rate = buffer_config.sample_rate;
         self.has_audio_input = audio_io_layout.main_input_channels.is_some();
-        let saved = self.params.saved_state.lock().clone();
-        let mut rt = self.runtime.lock();
-        rt.engine.set_sample_rate(self.sample_rate);
-        if !saved.is_empty() {
-            if let Ok(snap) = serde_json::from_str::<Tbd16Snapshot>(&saved) {
-                rt.restore_snapshot(snap);
-            }
-        }
+        self.runtime.lock().engine.set_sample_rate(self.sample_rate);
+        // The engine runs in fixed 32-frame blocks at 44.1 kHz, which delays the output by one
+        // block. Reporting it lets the host's delay compensation line the plugin up.
+        let latency = CTAG_BLOCK_FRAMES as f32 * self.sample_rate / CTAG_NATIVE_SAMPLE_RATE;
+        context.set_latency_samples(latency.round() as u32);
         true
     }
 
     fn reset(&mut self) {
-        if let Some(mut rt) = self.runtime.try_lock() {
-            rt.sequencer.reset_playhead();
+        // CLAP calls `reset` on the audio thread, so never wait for the lock here.
+        match self.runtime.try_lock() {
+            Some(mut rt) => rt.sequencer.reset_playhead(),
+            None => self.pending_reset = true,
         }
     }
 
@@ -193,9 +227,8 @@ impl Plugin for Tbd16Plugin {
             return ProcessStatus::Normal;
         }
 
-        self.midi_in_buf.clear();
         while let Some(ev) = context.next_event() {
-            match ev {
+            let bytes = match ev {
                 NoteEvent::NoteOn {
                     channel,
                     note,
@@ -203,50 +236,58 @@ impl Plugin for Tbd16Plugin {
                     ..
                 } => {
                     let vel = (velocity * 127.0).round().clamp(1.0, 127.0) as u8;
-                    self.midi_in_buf
-                        .extend_from_slice(&[0x90 | (channel & 0x0F), note & 0x7F, vel]);
+                    [0x90 | (channel & 0x0F), note & 0x7F, vel]
                 }
                 NoteEvent::NoteOff { channel, note, .. } => {
-                    self.midi_in_buf
-                        .extend_from_slice(&[0x80 | (channel & 0x0F), note & 0x7F, 0]);
+                    [0x80 | (channel & 0x0F), note & 0x7F, 0]
                 }
                 NoteEvent::MidiCC {
-                    channel,
-                    cc,
-                    value,
-                    ..
+                    channel, cc, value, ..
                 } => {
                     let v = (value * 127.0).round().clamp(0.0, 127.0) as u8;
-                    self.midi_in_buf
-                        .extend_from_slice(&[0xB0 | (channel & 0x0F), cc & 0x7F, v]);
+                    [0xB0 | (channel & 0x0F), cc & 0x7F, v]
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            push_midi(
+                &mut self.midi_in,
+                TimedMidi {
+                    offset: ev.timing(),
+                    bytes,
+                },
+            );
         }
 
-        let transport = context.transport();
-        let host_sync = self.params.host_sync.value();
-        let host_bpm = if host_sync {
-            transport.tempo.map(|t| t as f32)
-        } else {
-            None
+        let budget =
+            Duration::from_secs_f64(num_samples as f64 / self.sample_rate.max(1.0) as f64 / 4.0);
+        let Some(mut rt) = self.runtime.try_lock_for(budget) else {
+            // The editor is busy (switching CTAG plugin, restoring state). Drop this block rather
+            // than stall the host, and keep its MIDI for the next block.
+            for channel in buffer.as_slice() {
+                channel.fill(0.0);
+            }
+            for ev in &mut self.midi_in {
+                ev.offset = 0;
+            }
+            return ProcessStatus::KeepAlive;
         };
 
-        let mg = self.params.master_gain.value();
-        let dw = self.params.delay_wet.value();
-        let rw = self.params.reverb_wet.value();
-        let dr = self.params.master_drive.value();
+        if std::mem::take(&mut self.pending_reset) {
+            rt.sequencer.reset_playhead();
+        }
+
         let midi_out_all = self.params.midi_out_all.value();
-
-        let mut rt = self.runtime.lock();
-
         if midi_out_all != self.last_midi_out_all {
             self.last_midi_out_all = midi_out_all;
             rt.sequencer.midi_out_all_tracks = midi_out_all;
         }
 
+        let transport = context.transport();
+        let host_sync = self.params.host_sync.value();
+        let mut host_bpm = None;
         let mut host_pos_beats = None;
         if host_sync {
+            host_bpm = transport.tempo.map(|t| t as f32);
             if transport.playing && !self.last_host_playing {
                 rt.sequencer.playing = true;
                 rt.sequencer.reset_playhead();
@@ -261,111 +302,118 @@ impl Plugin for Tbd16Plugin {
             if transport.playing {
                 host_pos_beats = transport.pos_beats();
             }
+        } else {
+            // Re-arm edge detection so turning sync back on mid-playback starts the sequencer.
+            self.last_host_playing = false;
         }
 
-        if (mg - self.last_master_gain).abs() > 1e-4 {
-            self.last_master_gain = mg;
-            let v = (mg * 4095.0).round() as i32;
-            rt.global_fx.master_level = v;
-            let _ = rt.engine.set_param("sum_lev", v);
-        }
-        if (dw - self.last_delay_wet).abs() > 1e-4 {
-            self.last_delay_wet = dw;
-            let v = (dw * 4095.0).round() as i32;
-            rt.global_fx.delay_level = v;
-            let _ = rt.engine.set_param("fx1_amount", v);
-        }
-        if (rw - self.last_reverb_wet).abs() > 1e-4 {
-            self.last_reverb_wet = rw;
-            let v = (rw * 4095.0).round() as i32;
-            rt.global_fx.reverb_level = v;
-            let _ = rt.engine.set_param("fx2_amount", v);
-        }
-        if (dr - self.last_drive).abs() > 1e-4 {
-            self.last_drive = dr;
-            let v = (dr * 4095.0).round() as i32;
-            rt.global_fx.master_drive = v;
-            let _ = rt.engine.set_param("sum_drive", v);
+        // Host parameters map onto the engine's 0..4095 global FX controls.
+        let fx = [
+            (
+                self.params.master_gain.value(),
+                &mut self.last_master_gain,
+                "sum_lev",
+            ),
+            (
+                self.params.delay_wet.value(),
+                &mut self.last_delay_wet,
+                "fx1_amount",
+            ),
+            (
+                self.params.reverb_wet.value(),
+                &mut self.last_reverb_wet,
+                "fx2_amount",
+            ),
+            (
+                self.params.master_drive.value(),
+                &mut self.last_drive,
+                "sum_drive",
+            ),
+        ];
+        for (value, last, engine_id) in fx {
+            if (value - *last).abs() > 1e-4 {
+                *last = value;
+                let v = (value * 4095.0).round() as i32;
+                match engine_id {
+                    "sum_lev" => rt.global_fx.master_level = v,
+                    "fx1_amount" => rt.global_fx.delay_level = v,
+                    "fx2_amount" => rt.global_fx.reverb_level = v,
+                    _ => rt.global_fx.master_drive = v,
+                }
+                let _ = rt.engine.set_param(engine_id, v);
+            }
         }
 
-        // Only accept external host audio when Track 16 (Audio Input) is explicitly unmuted,
-        // or when a standalone CTAG audio-effect plugin is loaded.
-        let accept_in = self.has_audio_input
-            && (!rt.engine.is_groovebox() || !rt.sequencer.tracks[15].muted);
+        let accept_in =
+            self.has_audio_input && (!rt.engine.is_groovebox() || !rt.sequencer.tracks[15].muted);
 
-        let channels = buffer.as_slice();
-        if channels.len() >= 2 {
-            let (left_slice, rest) = channels.split_at_mut(1);
-            let left = &mut left_slice[0][..num_samples];
-            let right = &mut rest[0][..num_samples];
+        // Both layouts have exactly two output channels.
+        if let [left, right] = buffer.as_slice() {
             rt.process_audio_synced(
                 left,
                 right,
                 self.sample_rate,
-                &self.midi_in_buf,
-                host_bpm,
-                host_pos_beats,
-                accept_in,
-            );
-        } else if channels.len() == 1 {
-            let mut dummy_r = vec![0.0f32; num_samples];
-            let left = &mut channels[0][..num_samples];
-            rt.process_audio_synced(
-                left,
-                &mut dummy_r,
-                self.sample_rate,
-                &self.midi_in_buf,
+                &self.midi_in,
                 host_bpm,
                 host_pos_beats,
                 accept_in,
             );
         }
+        self.midi_in.clear();
 
-        // Emit sequencer MIDI Out events back to the host DAW (extdrum/extsynth tracks, or all tracks when enabled)
-        if !rt.daw_midi_out.is_empty() {
-            let mut i = 0;
-            while i + 2 < rt.daw_midi_out.len() {
-                let st = rt.daw_midi_out[i];
-                let d1 = rt.daw_midi_out[i + 1] & 0x7F;
-                let d2 = rt.daw_midi_out[i + 2] & 0x7F;
-                let ch = st & 0x0F;
-                match st & 0xF0 {
-                    0x90 if d2 > 0 => {
-                        context.send_event(NoteEvent::NoteOn {
-                            timing: 0,
-                            voice_id: None,
-                            channel: ch,
-                            note: d1,
-                            velocity: d2 as f32 / 127.0,
-                        });
-                        i += 3;
-                    }
-                    0x80 | 0x90 => {
-                        context.send_event(NoteEvent::NoteOff {
-                            timing: 0,
-                            voice_id: None,
-                            channel: ch,
-                            note: d1,
-                            velocity: 0.0,
-                        });
-                        i += 3;
-                    }
-                    0xB0 => {
-                        context.send_event(NoteEvent::MidiCC {
-                            timing: 0,
-                            channel: ch,
-                            cc: d1,
-                            value: d2 as f32 / 127.0,
-                        });
-                        i += 3;
-                    }
-                    _ => i += 1,
-                }
-            }
-            rt.daw_midi_out.clear();
+        let last_sample = num_samples as u32 - 1;
+        for ev in rt.daw_midi_out.drain(..) {
+            let timing = ev.offset.min(last_sample);
+            let [status, d1, d2] = ev.bytes;
+            let (channel, d1, d2) = (status & 0x0F, d1 & 0x7F, d2 & 0x7F);
+            let event = match status & 0xF0 {
+                0x90 if d2 > 0 => NoteEvent::NoteOn {
+                    timing,
+                    voice_id: None,
+                    channel,
+                    note: d1,
+                    velocity: d2 as f32 / 127.0,
+                },
+                0x80 | 0x90 => NoteEvent::NoteOff {
+                    timing,
+                    voice_id: None,
+                    channel,
+                    note: d1,
+                    velocity: 0.0,
+                },
+                0xB0 => NoteEvent::MidiCC {
+                    timing,
+                    channel,
+                    cc: d1,
+                    value: d2 as f32 / 127.0,
+                },
+                _ => continue,
+            };
+            context.send_event(event);
+        }
+
+        if let Some(rec) = rt.take_pending_recording() {
+            context.execute_background(Task::FinalizeRecording(rec));
         }
 
         ProcessStatus::KeepAlive
+    }
+}
+
+/// Queues `ev` without growing past `MIDI_QUEUE_CAPACITY` (so the audio thread never
+/// allocates). When full, a note-off replaces the oldest queued note-on so no note hangs;
+/// anything else is dropped.
+fn push_midi(queue: &mut Vec<TimedMidi>, ev: TimedMidi) {
+    if queue.len() < MIDI_QUEUE_CAPACITY {
+        queue.push(ev);
+        return;
+    }
+    let is_note_on = |e: &TimedMidi| e.bytes[0] & 0xF0 == 0x90 && e.bytes[2] > 0;
+    if !is_note_on(&ev) && matches!(ev.bytes[0] & 0xF0, 0x80 | 0x90) {
+        if let Some(i) = queue.iter().position(is_note_on) {
+            queue.remove(i);
+            queue.push(ev);
+        }
     }
 }
 
@@ -373,8 +421,10 @@ impl ClapPlugin for Tbd16Plugin {
     const CLAP_ID: &'static str = "com.zerosize-audio.zs16";
     const CLAP_DESCRIPTION: Option<&'static str> =
         Some("16-track groovebox on the CTAG TBD DSP engine (TBD-compatible)");
-    const CLAP_MANUAL_URL: Option<&'static str> = Some("https://github.com/zerosize-audio/tbd-16#readme");
-    const CLAP_SUPPORT_URL: Option<&'static str> = Some("https://github.com/zerosize-audio/tbd-16/issues");
+    const CLAP_MANUAL_URL: Option<&'static str> =
+        Some("https://github.com/zerosize-audio/tbd-16#readme");
+    const CLAP_SUPPORT_URL: Option<&'static str> =
+        Some("https://github.com/zerosize-audio/tbd-16/issues");
     const CLAP_FEATURES: &'static [ClapFeature] = &[
         ClapFeature::Instrument,
         ClapFeature::Synthesizer,
@@ -399,3 +449,35 @@ nih_export_vst3!(Tbd16Plugin);
 
 #[cfg(target_os = "macos")]
 clap_wrapper::export_auv2!();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(status: u8, note: u8, vel: u8) -> TimedMidi {
+        TimedMidi {
+            offset: 0,
+            bytes: [status, note, vel],
+        }
+    }
+
+    #[test]
+    fn full_midi_queue_drops_note_ons_keeps_note_offs_and_never_grows() {
+        let mut q = Vec::with_capacity(MIDI_QUEUE_CAPACITY);
+        for i in 0..MIDI_QUEUE_CAPACITY {
+            push_midi(&mut q, ev(0x90, (i % 128) as u8, 100));
+        }
+        let cap = q.capacity();
+
+        push_midi(&mut q, ev(0x91, 1, 100));
+        assert!(
+            !q.iter().any(|e| e.bytes[0] == 0x91),
+            "note-on into a full queue is dropped"
+        );
+
+        push_midi(&mut q, ev(0x80, 60, 0));
+        assert_eq!(q.last().unwrap().bytes, [0x80, 60, 0]);
+        assert_eq!(q.len(), MIDI_QUEUE_CAPACITY);
+        assert_eq!(q.capacity(), cap);
+    }
+}
