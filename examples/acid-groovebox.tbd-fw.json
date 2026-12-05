@@ -1,0 +1,19 @@
+{
+  "name": "Acid Kit",
+  "version": "1.0.0",
+  "plugin_id": "GrooveBoxRack",
+  "preset_index": 0,
+  "track_machines": [
+    [0, "ab"],
+    [1, "fmb"],
+    [2, "as"],
+    [3, "hh2"],
+    [4, "rs"],
+    [5, "cl"],
+    [8, "td3"],
+    [9, "td3"],
+    [10, "mo"],
+    [11, "tbdait"],
+    [14, "pp"]
+  ]
+}

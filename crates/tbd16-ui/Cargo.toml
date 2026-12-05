@@ -1,0 +1,12 @@
+[package]
+name = "tbd16-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tbd16-core = { path = "../tbd16-core" }
+tbd16-dsp = { path = "../tbd16-dsp" }
+rfd = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tiny-skia = "0.11"

@@ -1,0 +1,31 @@
+[package]
+name = "tbd16-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "tbd16_plugin"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "tbd16-standalone"
+path = "src/main.rs"
+
+[dependencies]
+tbd16-dsp = { path = "../tbd16-dsp" }
+tbd16-core = { path = "../tbd16-core" }
+tbd16-ui = { path = "../tbd16-ui" }
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["standalone"] }
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+clap-wrapper = { version = "0.18", default-features = false, features = ["auv2", "parallel"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.1"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }

@@ -1,0 +1,45 @@
+ZS-16 for TBD
+https://github.com/zerosize-audio/tbd-16
+
+Copyright (C) 2026 zerosize-audio contributors.
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, version 3 only. It is distributed WITHOUT ANY WARRANTY. See LICENSE.
+
+ZS-16 is an independent project. It is not made, endorsed or supported by
+dadamachines or by CTAG. "dadamachines" and "TBD-16" are trademarks of
+dadamachines and are used here only to describe compatibility.
+
+
+Upstream code
+-------------
+
+ZS-16 builds and links the DSP engine from the dadamachines TBD-16 firmware,
+included as the git submodule vendor/ctag-tbd:
+
+  dadamachines/ctag-tbd  https://github.com/dadamachines/ctag-tbd
+  (fork of ctag-fh-kiel/ctag-tbd  https://github.com/ctag-fh-kiel/ctag-tbd)
+  Licence: GPL-3.0-only, except the WebUI (see below).
+
+  (c) 2020-2026 Robert Manzke: CTAG TBD engine / platform core, DrumRack,
+      original hardware research.
+  (c) 2014-2026 Johannes Elias Lohbihler for dadamachines: TBD-16 adaptation,
+      documentation, co-author of the macro/preset/rack layer.
+  (c) 2025-2026 Per-Olov Jernberg (possan): macro/preset system and rack layer
+      (GrooveBoxRack).
+
+Third-party libraries vendored by upstream under components/ and simulator/
+(Mutable Instruments eurorack, MoogLadders, airwindows, esp-dsp, RapidJSON and
+others) keep their own licences. See the upstream repository for details.
+
+The factory sound library and sample ROM (sdcard_image/, sample-rom.tbd)
+come from the same upstream repository and are distributed under its terms.
+
+
+Not included
+------------
+
+The dadamachines TBD-16 WebUI (upstream sdcard_image/www/) is proprietary,
+(c) dadamachines / Johannes Elias Lohbihler. It is not part of ZS-16, and the
+bundler skips it.
