@@ -74,10 +74,21 @@ fn main() {
         }
     }
 
-    let dst = cmake::Config::new(&cpp_dir)
-        .define("CTAG_ROOT", &vendor_dir)
-        .profile("Release")
-        .build();
+    // Use the *target* platform (build scripts are compiled for the host).
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    let mut config = cmake::Config::new(&cpp_dir);
+    config.define("CTAG_ROOT", &vendor_dir).profile("Release");
+    println!("cargo:rerun-if-env-changed=CMAKE_GENERATOR");
+    if target_env == "msvc" && std::env::var_os("CMAKE_GENERATOR").is_none() {
+        // The upstream DSP code is written for GCC and Clang (`__attribute__`, VLAs, template
+        // quirks) and does not compile with cl.exe. clang-cl accepts it and still produces
+        // MSVC-ABI objects. Needs the "C++ Clang tools for Windows" Visual Studio component.
+        // Set CMAKE_GENERATOR (e.g. to Ninja with CC/CXX=clang-cl) to choose another setup.
+        config.generator_toolset("ClangCL");
+    }
+    let dst = config.build();
 
     println!(
         "cargo:rustc-link-search=native={}",
@@ -87,9 +98,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static=mutable");
     println!("cargo:rustc-link-lib=static=esp_dsp");
 
-    // Use the *target* platform (build scripts are compiled for the host).
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     match target_os.as_str() {
         "macos" | "ios" | "freebsd" => println!("cargo:rustc-link-lib=c++"),
         // MSVC links its C++ runtime automatically.

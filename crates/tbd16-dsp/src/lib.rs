@@ -418,10 +418,12 @@ fn midi_is_release(seg: &[u8]) -> bool {
     let data = &seg[1..];
     match status & 0xF0 {
         0x80 => true,
-        0x90 => data.chunks_exact(2).any(|p| p[1] == 0),
+        0x90 => data.as_chunks::<2>().0.iter().any(|&[_, vel]| vel == 0),
         0xB0 => data
-            .chunks_exact(2)
-            .any(|p| matches!(p[0], 120 | 123) || (p[0] == 64 && p[1] < 64)),
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|&[cc, val]| matches!(cc, 120 | 123) || (cc == 64 && val < 64)),
         _ => status == 0xFF,
     }
 }
@@ -1011,8 +1013,8 @@ impl CtagEngine {
                 quantum,
             );
 
-            for frame in block.chunks_exact(2) {
-                self.out_fifo.push([frame[0], frame[1]]);
+            for &frame in block.as_chunks::<2>().0 {
+                self.out_fifo.push(frame);
             }
         }
         let out = self.out_fifo[self.out_fifo_pos];

@@ -27,7 +27,8 @@ add_definitions(
 )
 
 if(MSVC)
-    # MSVC / clang-cl. Untested: upstream sources may still need fixes (VLAs, unistd.h, fcntl.h).
+    # clang-cl (build.rs selects the ClangCL toolset): cl.exe itself cannot compile the GCC-style
+    # upstream sources.
     add_compile_options(/O2 /EHsc /bigobj /utf-8 /wd4244 /wd4267 /wd4305 /wd4996 /wd4018 /wd4146 /wd4838)
     add_compile_definitions(_USE_MATH_DEFINES NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 else()
