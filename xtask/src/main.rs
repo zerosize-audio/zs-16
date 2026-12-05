@@ -68,6 +68,10 @@ fn bundle_all() -> Result<()> {
         )
         .into());
     }
+    // A loose copy next to the standalone app and the CLAP: the standalone finds assets beside its
+    // executable, and a release archive of `bundled/` is then complete as it is.
+    copy_sdcard_image(&sd_src, &bundled_dir.join("sdcard_image"))?;
+    fs::copy(&rom_src, bundled_dir.join("sample-rom.tbd"))?;
     for bundle in &bundles {
         // Linux and Windows CLAP plugins are single files with nowhere to put assets; they fall
         // back to $TBD16_SDCARD_ROOT and the user directories.
@@ -90,11 +94,38 @@ fn bundle_all() -> Result<()> {
         }
     }
 
+    // The dadamachines WebUI must never ship. Fail loudly if a `www` folder slipped in anywhere.
+    if let Some(www) = find_dir_named(&bundled_dir, "www")? {
+        return Err(format!("{} must not be redistributed", www.display()).into());
+    }
+
     println!("\nBundles in {}:", bundled_dir.display());
     for path in bundles.iter().chain([&standalone]) {
         println!("  {}", path.display());
     }
+    println!(
+        "  {} (factory assets)",
+        bundled_dir.join("sdcard_image").display()
+    );
     Ok(())
+}
+
+fn find_dir_named(root: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n == name) {
+                return Ok(Some(path));
+            }
+            if let Some(found) = find_dir_named(&path, name)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Honours `CARGO_TARGET_DIR` the way Cargo does.
