@@ -20,7 +20,7 @@ use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
 use parking_lot::Mutex;
 
-use tbd16_core::{PendingRecording, Tbd16Runtime, TimedMidi};
+use tbd16_core::{HostSync, HostTransport, PendingRecording, Tbd16Runtime, TimedMidi};
 use tbd16_dsp::{CTAG_BLOCK_FRAMES, CTAG_NATIVE_SAMPLE_RATE};
 
 /// Incoming MIDI events held for one block (and carried into the next if a block is skipped).
@@ -34,7 +34,7 @@ pub struct Tbd16Plugin {
     midi_in: Vec<TimedMidi>,
     /// Set by `reset()` when the editor held the lock; applied at the start of the next block.
     pending_reset: bool,
-    last_host_playing: bool,
+    host_sync: HostSync,
     last_master_gain: f32,
     last_delay_wet: f32,
     last_reverb_wet: f32,
@@ -127,7 +127,7 @@ impl Default for Tbd16Plugin {
             has_audio_input: false,
             midi_in: Vec::with_capacity(MIDI_QUEUE_CAPACITY),
             pending_reset: false,
-            last_host_playing: false,
+            host_sync: HostSync::default(),
             last_master_gain: 0.5,
             last_delay_wet: 0.37,
             last_reverb_wet: 0.49,
@@ -282,30 +282,19 @@ impl Plugin for Tbd16Plugin {
             rt.sequencer.midi_out_all_tracks = midi_out_all;
         }
 
+        // The standalone app's audio backend reports a transport that is always playing at a
+        // fixed tempo, so there the panel's own PLAY button and tempo are in charge.
+        let follow_host =
+            self.params.host_sync.value() && context.plugin_api() != PluginApi::Standalone;
         let transport = context.transport();
-        let host_sync = self.params.host_sync.value();
-        let mut host_bpm = None;
-        let mut host_pos_beats = None;
-        if host_sync {
-            host_bpm = transport.tempo.map(|t| t as f32);
-            if transport.playing && !self.last_host_playing {
-                rt.sequencer.playing = true;
-                rt.sequencer.reset_playhead();
-                rt.state_rev = rt.state_rev.wrapping_add(1);
-            } else if !transport.playing && self.last_host_playing {
-                rt.sequencer.playing = false;
-                rt.stop_all_notes();
-                rt.sequencer.reset_playhead();
-                rt.state_rev = rt.state_rev.wrapping_add(1);
-            }
-            self.last_host_playing = transport.playing;
-            if transport.playing {
-                host_pos_beats = transport.pos_beats();
-            }
-        } else {
-            // Re-arm edge detection so turning sync back on mid-playback starts the sequencer.
-            self.last_host_playing = false;
-        }
+        let (host_bpm, host_pos_beats) = self.host_sync.update(
+            &mut rt,
+            follow_host.then(|| HostTransport {
+                playing: transport.playing,
+                tempo_bpm: transport.tempo,
+                pos_beats: transport.pos_beats(),
+            }),
+        );
 
         // Host parameters map onto the engine's 0..4095 global FX controls.
         let fx = [

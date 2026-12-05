@@ -33,7 +33,7 @@ A TBD-compatible groovebox plugin for macOS, Windows and Linux: VST3, CLAP, AUv2
 - Emulates the RP2350 side of the instrument in Rust: a 16-track, 6-pattern, 64-step sequencer with parameter locks, Euclidean and arpeggiator modes, the SPI command bus that drives the DSP, and the 128×64 OLED.
 - Draws the 110 × 110 mm panel from its measured geometry: 4 push encoders, 30 buttons, 19 LEDs and the OLED, all rendered with tiny-skia.
 - Loads the factory SD-card library (kits, presets, samples), `.tbd` sample ROMs, user WAVs, kit and preset JSON, and firmware files (`.uf2`, `.bin`, `.dylib`/`.so` DSP modules).
-- Syncs to host tempo and transport, takes MIDI in, sends sequencer MIDI out, and saves its state with the DAW project.
+- Locks to the host's tempo, transport and song position (see [Syncing to your DAW](#syncing-to-your-daw)), takes MIDI in, sends sequencer MIDI out, and saves its state with the DAW project.
 
 | Boot | Project menu | CTAG plugin browser |
 | :---: | :---: | :---: |
@@ -128,6 +128,19 @@ Click and drag on the panel, or use the keyboard.
 | `Option` (macOS) / `Alt` | HYPER (fine adjustment) |
 
 **Loading files.** Use FUNC 1 or drop a file onto the panel. On macOS, right-clicking the panel also opens a menu for browsing presets, kits and samples, saving presets and kits, and loading a WAV. Accepted files: `.tbd` sample ROMs, `.wav` samples, kit, preset and project `.json` files, `*.tbd-fw.json` manifests (see [`examples/`](examples/)), `.uf2` and `.bin` firmware images (their metadata is read and shown), and native DSP modules (`.dylib` / `.so`).
+
+### Syncing to your DAW
+
+With the **DAW Transport Sync** parameter on (the default), the plugin follows the host:
+
+- Pressing play in the DAW starts the sequencer; stopping the DAW stops it and releases every sounding note.
+- Tempo follows the host, including tempo changes.
+- The sequencer locks to the song position. A 16-step pattern is one 4/4 bar counted from the start of the song, so starting playback in the middle of a bar picks the pattern up at the matching step, and looping or jumping around the timeline relocks at once.
+- During a count-in or pre-roll the sequencer waits, and step 1 lands on the downbeat.
+
+Turn the parameter off to run the sequencer from the panel's PLAY button and tempo instead. The standalone app always runs on its own clock.
+
+The sequencer's notes also go to the plugin's MIDI output, so you can record them or drive other instruments. By default only tracks that play external MIDI machines are sent; turn on **MIDI Out All Tracks** to send every track. Each track uses its own MIDI channel.
 
 ## Building from source
 

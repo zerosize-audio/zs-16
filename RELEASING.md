@@ -16,7 +16,10 @@ published until someone presses "Publish release".
 3. **Green CI on `main`.** All three platforms must pass.
 4. **Host test.** Load the VST3 and CLAP (and the AU on macOS) from the CI
    artifacts in at least one DAW per platform you can reach, and check:
-   - playback and stop, following host tempo;
+   - host sync: play and stop, a tempo change, starting mid-bar, a loop
+     region, and a count-in (step 1 must land on the downbeat);
+   - MIDI out recorded into a clip with "MIDI Out All Tracks" on: no hanging
+     notes after stop;
    - saving and reopening a project;
    - loading a WAV and a `.tbd` sample ROM;
    - closing the editor while a file dialog is open;

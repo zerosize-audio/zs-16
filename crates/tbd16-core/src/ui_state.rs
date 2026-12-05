@@ -300,6 +300,53 @@ impl Default for UiRenderSnapshot {
     }
 }
 
+/// The host's transport as reported for one process block.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HostTransport {
+    pub playing: bool,
+    pub tempo_bpm: Option<f64>,
+    /// Song position in quarter notes; negative during a count-in or pre-roll.
+    pub pos_beats: Option<f64>,
+}
+
+/// Follows the host transport: starts the sequencer from the top when the host starts, stops it
+/// and releases every sounding note when the host stops, and hands tempo and song position to
+/// [`Tbd16Runtime::process_audio_synced`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostSync {
+    last_playing: bool,
+}
+
+impl HostSync {
+    /// Call once per block before [`Tbd16Runtime::process_audio_synced`], with `None` when
+    /// syncing is off. Returns the `(host_bpm, host_pos_beats)` arguments for that call.
+    pub fn update(
+        &mut self,
+        rt: &mut Tbd16Runtime,
+        transport: Option<HostTransport>,
+    ) -> (Option<f32>, Option<f64>) {
+        let Some(t) = transport else {
+            // Re-arm edge detection so turning sync back on mid-playback starts the sequencer.
+            self.last_playing = false;
+            return (None, None);
+        };
+        if t.playing && !self.last_playing {
+            rt.sequencer.playing = true;
+            rt.sequencer.reset_playhead();
+            rt.state_rev = rt.state_rev.wrapping_add(1);
+        } else if !t.playing && self.last_playing {
+            rt.sequencer.playing = false;
+            rt.stop_all_notes();
+            rt.sequencer.reset_playhead();
+            rt.state_rev = rt.state_rev.wrapping_add(1);
+        }
+        self.last_playing = t.playing;
+        let bpm = t.tempo_bpm.map(|b| b as f32);
+        let pos = if t.playing { t.pos_beats } else { None };
+        (bpm, pos)
+    }
+}
+
 pub struct Tbd16Runtime {
     pub defs: SynthDefinitions,
     pub engine: CtagEngine,
@@ -4789,4 +4836,258 @@ fn format_pan(pan: i32) -> String {
 /// Engine parameter value for a Rompler bank/slice index (index * 32, saturating, max 4095).
 fn sample_index_param(idx: u32) -> i32 {
     idx.saturating_mul(32).min(4095) as i32
+}
+
+#[cfg(test)]
+mod host_sync_tests {
+    use super::*;
+    use crate::test_util::SROM_TEST_LOCK;
+
+    const SR: f32 = 48_000.0;
+    const BLOCK: usize = 64;
+
+    /// Runtime with one kick on step 1 of track 1's 16-step pattern: one note-on per bar.
+    fn one_hit_per_bar() -> Tbd16Runtime {
+        crate::test_util::init_test_env();
+        let mut rt = Tbd16Runtime::new().expect("runtime init");
+        rt.sequencer.clear_all_patterns();
+        rt.sequencer.midi_out_all_tracks = true;
+        rt.sequencer.shuffle = 0.0;
+        let pat = rt.sequencer.tracks[0].active_pattern_data_mut();
+        pat.length = 16;
+        pat.steps[0].active = true;
+        rt
+    }
+
+    /// Plays `blocks` blocks through `sync`; `transport(block_start_sample)` gives the host state.
+    /// Returns (absolute sample, bytes) of every MIDI message sent to the host.
+    fn run(
+        rt: &mut Tbd16Runtime,
+        sync: &mut HostSync,
+        blocks: usize,
+        start_sample: u64,
+        mut transport: impl FnMut(u64) -> Option<HostTransport>,
+    ) -> Vec<(u64, [u8; 3])> {
+        let mut out = Vec::new();
+        let mut l = vec![0.0f32; BLOCK];
+        let mut r = vec![0.0f32; BLOCK];
+        for b in 0..blocks as u64 {
+            let at = start_sample + b * BLOCK as u64;
+            let (bpm, pos) = sync.update(rt, transport(at));
+            rt.process_audio_synced(&mut l, &mut r, SR, &[], bpm, pos, false);
+            out.extend(
+                rt.daw_midi_out
+                    .drain(..)
+                    .map(|e| (at + e.offset as u64, e.bytes)),
+            );
+        }
+        out
+    }
+
+    fn note_ons(events: &[(u64, [u8; 3])]) -> Vec<u64> {
+        events
+            .iter()
+            .filter(|(_, b)| b[0] & 0xF0 == 0x90 && b[2] > 0)
+            .map(|(t, _)| *t)
+            .collect()
+    }
+
+    /// Host transport at `bpm` whose beat 0 falls on absolute sample `zero` (may be negative).
+    fn rolling(bpm: f64, zero: i64) -> impl FnMut(u64) -> Option<HostTransport> {
+        move |at| {
+            let secs = (at as i64 - zero) as f64 / SR as f64;
+            Some(HostTransport {
+                playing: true,
+                tempo_bpm: Some(bpm),
+                pos_beats: Some(secs * bpm / 60.0),
+            })
+        }
+    }
+
+    fn samples_per_beat(bpm: f64) -> f64 {
+        SR as f64 * 60.0 / bpm
+    }
+
+    fn assert_near(actual: &[u64], expected: &[f64]) {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "note-ons at {actual:?}, expected {expected:?}"
+        );
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                (*a as f64 - e).abs() <= 2.0,
+                "note-on at sample {a}, expected {e} (all: {actual:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn host_start_from_zero_hits_every_downbeat() {
+        let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = one_hit_per_bar();
+        let mut sync = HostSync::default();
+        let spb = samples_per_beat(120.0);
+        // Just over 3 bars.
+        let blocks = (12.5 * spb) as usize / BLOCK;
+        let events = run(&mut rt, &mut sync, blocks, 0, rolling(120.0, 0));
+        let ons = note_ons(&events);
+        assert!(rt.sequencer.playing);
+        assert!((rt.sequencer.bpm - 120.0).abs() < 0.01);
+        assert_near(&ons, &[0.0, 4.0 * spb, 8.0 * spb, 12.0 * spb]);
+        // Every note sent to the host is released again, drums included.
+        let offs: Vec<u64> = events
+            .iter()
+            .filter(|(_, b)| b[0] & 0xF0 == 0x80 || (b[0] & 0xF0 == 0x90 && b[2] == 0))
+            .map(|(t, _)| *t)
+            .collect();
+        assert_eq!(
+            offs.len(),
+            ons.len(),
+            "note-ons {ons:?}, note-offs {offs:?}"
+        );
+        for (on, off) in ons.iter().zip(&offs) {
+            assert!(
+                off > on && off - on < spb as u64,
+                "note-on {on}, note-off {off}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_start_mid_bar_waits_for_the_next_downbeat() {
+        let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = one_hit_per_bar();
+        let mut sync = HostSync::default();
+        let spb = samples_per_beat(128.0);
+        // The host starts at beat 6 (halfway through bar 2): beat 0 lay 6 beats before sample 0.
+        let zero = -(6.0 * spb) as i64;
+        let blocks = (7.0 * spb) as usize / BLOCK;
+        let ons = note_ons(&run(&mut rt, &mut sync, blocks, 0, rolling(128.0, zero)));
+        // Next bar lines: beat 8 and beat 12, i.e. 2 and 6 beats after the start.
+        assert_near(&ons, &[2.0 * spb, 6.0 * spb]);
+    }
+
+    #[test]
+    fn count_in_is_silent_and_step_one_lands_on_beat_zero() {
+        let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = one_hit_per_bar();
+        let mut sync = HostSync::default();
+        let spb = samples_per_beat(100.0);
+        // One bar of count-in that does not divide into whole blocks.
+        let zero = (4.0 * spb) as i64 + 17;
+        let blocks = (6.0 * spb) as usize / BLOCK;
+        let ons = note_ons(&run(&mut rt, &mut sync, blocks, 0, rolling(100.0, zero)));
+        assert_near(&ons, &[zero as f64]);
+    }
+
+    #[test]
+    fn loop_and_seek_relock_to_the_host_position() {
+        let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = one_hit_per_bar();
+        let mut sync = HostSync::default();
+        let spb = samples_per_beat(120.0);
+        // A 2-bar loop (beats 0..8) that the host plays twice.
+        let loop_len = (8.0 * spb) as u64;
+        let blocks = (2 * loop_len) as usize / BLOCK;
+        let ons = note_ons(&run(&mut rt, &mut sync, blocks, 0, |at| {
+            let pos = (at % loop_len) as f64 / spb;
+            Some(HostTransport {
+                playing: true,
+                tempo_bpm: Some(120.0),
+                pos_beats: Some(pos),
+            })
+        }));
+        // Each loop pass: beat 0 and beat 4. The wrap lands on a block start.
+        let wrap = loop_len.div_ceil(BLOCK as u64) * BLOCK as u64;
+        assert_eq!(ons.len(), 4, "note-ons at {ons:?}");
+        assert!(ons[0] <= 2 && (ons[1] as f64 - 4.0 * spb).abs() <= 2.0);
+        assert!(
+            ons[2].abs_diff(wrap) <= BLOCK as u64,
+            "loop restart at {}",
+            ons[2]
+        );
+        assert!(ons[3] > ons[2]);
+    }
+
+    #[test]
+    fn host_tempo_changes_follow_the_song_position() {
+        let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = one_hit_per_bar();
+        let mut sync = HostSync::default();
+        // 90 BPM for the first bar, then 150 BPM.
+        let spb90 = samples_per_beat(90.0);
+        let spb150 = samples_per_beat(150.0);
+        let bar1_end = 4.0 * spb90;
+        let blocks = (bar1_end + 8.5 * spb150) as usize / BLOCK;
+        let ons = note_ons(&run(&mut rt, &mut sync, blocks, 0, |at| {
+            let at = at as f64;
+            let (pos, bpm) = if at < bar1_end {
+                (at / spb90, 90.0)
+            } else {
+                (4.0 + (at - bar1_end) / spb150, 150.0)
+            };
+            Some(HostTransport {
+                playing: true,
+                tempo_bpm: Some(bpm),
+                pos_beats: Some(pos),
+            })
+        }));
+        assert!((rt.sequencer.bpm - 150.0).abs() < 0.01);
+        assert_near(
+            &ons,
+            &[
+                0.0,
+                bar1_end,
+                bar1_end + 4.0 * spb150,
+                bar1_end + 8.0 * spb150,
+            ],
+        );
+    }
+
+    #[test]
+    fn host_stop_releases_notes_and_stops_the_sequencer() {
+        let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = one_hit_per_bar();
+        let mut sync = HostSync::default();
+        let mut events = run(&mut rt, &mut sync, 4, 0, rolling(120.0, 0));
+        assert_eq!(note_ons(&events).len(), 1);
+        events.extend(run(&mut rt, &mut sync, 2, 4 * BLOCK as u64, |_| {
+            Some(HostTransport {
+                playing: false,
+                tempo_bpm: Some(120.0),
+                pos_beats: Some(0.1),
+            })
+        }));
+        assert!(!rt.sequencer.playing);
+        let (on_t, on) = events.iter().find(|(_, b)| b[0] & 0xF0 == 0x90).unwrap();
+        let released = events.iter().any(|(t, b)| {
+            t >= on_t
+                && b[1] == on[1]
+                && (b[0] & 0xF0 == 0x80 || (b[0] & 0xF0 == 0x90 && b[2] == 0))
+        });
+        assert!(released, "no note-off after stop: {events:?}");
+        assert!(rt.sequencer.tracks.iter().all(|t| t.active_note.is_none()));
+
+        // Starting again begins from the top of the pattern.
+        let ons = note_ons(&run(&mut rt, &mut sync, 2, 0, rolling(120.0, 0)));
+        assert_eq!(ons, vec![0]);
+    }
+
+    #[test]
+    fn sync_off_leaves_the_panel_in_charge() {
+        let _guard = SROM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = one_hit_per_bar();
+        let mut sync = HostSync::default();
+        rt.sequencer.bpm = 97.0;
+        assert_eq!(sync.update(&mut rt, None), (None, None));
+        assert!(!rt.sequencer.playing);
+        // Panel PLAY runs the free clock at the panel tempo.
+        rt.sequencer.playing = true;
+        let spb = samples_per_beat(97.0);
+        let blocks = (4.5 * spb) as usize / BLOCK;
+        let ons = note_ons(&run(&mut rt, &mut sync, blocks, 0, |_| None));
+        assert!((rt.sequencer.bpm - 97.0).abs() < 0.01);
+        assert_near(&ons, &[0.0, 4.0 * spb]);
+    }
 }

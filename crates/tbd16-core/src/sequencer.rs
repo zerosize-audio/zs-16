@@ -1334,7 +1334,15 @@ impl Sequencer {
         };
 
         // Host-synced mode: phase-lock to the DAW's beat position
-        if let Some(pos_beats) = host_pos_beats.filter(|b| b.is_finite() && *b >= 0.0) {
+        if let Some(pos_beats) = host_pos_beats.filter(|b| b.is_finite()) {
+            // Count-in / pre-roll: the host is playing but has not reached beat 0 yet. Wait in
+            // silence (no free-running fallback) so step 1 lands exactly on the downbeat.
+            if (pos_beats * 4.0) + delta_steps <= 0.0 {
+                self.host_synced_step = None;
+                self.last_host_pos_beats = Some(pos_beats);
+                self.host_pos_stalled_blocks = 0;
+                return;
+            }
             if let Some(prev_b) = self.last_host_pos_beats {
                 if (pos_beats - prev_b).abs() < 1e-9 {
                     self.host_pos_stalled_blocks = self.host_pos_stalled_blocks.saturating_add(1);
@@ -1683,6 +1691,26 @@ impl Sequencer {
         }
     }
 
+    /// Drum hits are one-shots inside the engine, as on the hardware, so they get no note-off
+    /// there. MIDI sent to the host still needs one, or recorded clips and downstream instruments
+    /// are left with hanging notes: send it to the DAW output only.
+    fn release_drum_on_daw(
+        &mut self,
+        ctx: &StepCtx,
+        at: u32,
+        note: u8,
+        route: Route,
+        out: &mut MidiSinks,
+    ) {
+        if route.to_daw {
+            let daw_only = Route {
+                to_int: false,
+                ..route
+            };
+            self.send_at(ctx, at, [0x80 | route.ch, note, 0], daw_only, false, out);
+        }
+    }
+
     /// Releases the track's sustaining note no later than `at` (its own gate end if earlier).
     fn release_active_note(&mut self, ctx: &StepCtx, at: u32, route: Route, out: &mut MidiSinks) {
         if let Some((prev_note, due)) = self.tracks[route.track].active_note.take() {
@@ -1835,7 +1863,9 @@ impl Sequencer {
                 self.release_active_note(ctx, start, route, out);
             }
             self.send_at(ctx, start, [0x90 | ch, note, vel], route, true, out);
-            if !is_drum {
+            if is_drum {
+                self.release_drum_on_daw(ctx, start.saturating_add(gate_samples), note, route, out);
+            } else {
                 if initial_delay == 0 {
                     self.tracks[ti].active_note = Some((note, start.saturating_add(gate_samples)));
                 } else {
@@ -1866,7 +1896,9 @@ impl Sequencer {
                     self.release_active_note(ctx, at, route, out);
                 }
                 self.send_at(ctx, at, [0x90 | ch, r_note, vel], route, true, out);
-                if !is_drum {
+                if is_drum {
+                    self.release_drum_on_daw(ctx, at.saturating_add(sub_gate), r_note, route, out);
+                } else {
                     self.send_at(
                         ctx,
                         at.saturating_add(sub_gate),

@@ -25,8 +25,9 @@ First public preview.
 - Loading of `.tbd` sample ROMs, WAV samples, kit, preset and project JSON,
   `*.tbd-fw.json` manifests, `.uf2`/`.bin` firmware metadata and native DSP
   modules.
-- Host tempo and transport sync, MIDI in, sequencer MIDI out, and state saved
-  with the DAW project.
+- Host sync: transport start/stop, tempo changes, and song-position lock
+  that follows loops, seeks and count-ins. MIDI in, sequencer MIDI out with a
+  note-off for every note, and state saved with the DAW project.
 
 [Unreleased]: https://github.com/zerosize-audio/zs-16/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/zerosize-audio/zs-16/releases/tag/v0.1.0

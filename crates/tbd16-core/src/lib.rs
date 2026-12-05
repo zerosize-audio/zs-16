@@ -17,8 +17,8 @@ pub use sequencer::{Sequencer, TimedMidi};
 pub use spi_api::{SpiCommandOpcode, SpiRequest, SpiResponse};
 pub use synthdefs::SynthDefinitions;
 pub use ui_state::{
-    ButtonId, EncoderId, HardwareLeds, Overlay, RecordMode, Screen, Tbd16Runtime, Tbd16Snapshot,
-    UiAction, UiRenderSnapshot,
+    ButtonId, EncoderId, HardwareLeds, HostSync, HostTransport, Overlay, RecordMode, Screen,
+    Tbd16Runtime, Tbd16Snapshot, UiAction, UiRenderSnapshot,
 };
 
 #[cfg(test)]
