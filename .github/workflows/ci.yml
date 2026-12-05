@@ -119,17 +119,29 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          path: src
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - name: Check the tag matches the crate version
         run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          version=$(grep -m1 '^version' src/Cargo.toml | cut -d'"' -f2)
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
             echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
             exit 1
           fi
+      - name: Source archive with submodules
+        # GitHub's own source archives leave out submodules; the GPL needs the full source.
+        # The proprietary WebUI is left out, as everywhere else.
+        run: |
+          name="zs-16-${GITHUB_REF_NAME#v}-src"
+          mv src "${name}"
+          tar --exclude=.git --exclude="${name}/vendor/ctag-tbd/sdcard_image/www" \
+            -czf "dist/${name}.tar.gz" "${name}"
+          mv "${name}" src
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -141,7 +153,7 @@ jobs:
             $0 ~ "^## \\[" tag "\\]" { found=1; next }
             found && /^## \[/ { exit }
             found { print }
-          ' ../CHANGELOG.md > "$notes_file"
+          ' ../src/CHANGELOG.md > "$notes_file"
           gh release create "${GITHUB_REF_NAME}" * \
             --repo "${GITHUB_REPOSITORY}" \
             --draft \

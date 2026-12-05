@@ -1,0 +1,43 @@
+name: Bug report
+description: Something does not work, crashes or sounds wrong.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: ZS-16 version
+      description: The release you downloaded, or the commit you built.
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [macOS, Windows, Linux]
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version and CPU
+      placeholder: macOS 15.2 on M2, Windows 11 x64, Ubuntu 24.04 x86_64
+  - type: dropdown
+    id: format
+    attributes:
+      label: Plugin format
+      options: [VST3, CLAP, AU, Standalone]
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host and version
+      placeholder: Ableton Live 12.1, Bitwig 5.3, REAPER 7.2, Logic Pro 11
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Attach a project or crash log if you can.
+    validations:
+      required: true

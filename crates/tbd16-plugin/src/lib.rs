@@ -140,7 +140,7 @@ impl Default for Tbd16Plugin {
 impl Plugin for Tbd16Plugin {
     const NAME: &'static str = "ZS-16";
     const VENDOR: &'static str = "zerosize-audio";
-    const URL: &'static str = "https://github.com/zerosize-audio/tbd-16";
+    const URL: &'static str = "https://github.com/zerosize-audio/zs-16";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
@@ -422,9 +422,9 @@ impl ClapPlugin for Tbd16Plugin {
     const CLAP_DESCRIPTION: Option<&'static str> =
         Some("16-track groovebox on the CTAG TBD DSP engine (TBD-compatible)");
     const CLAP_MANUAL_URL: Option<&'static str> =
-        Some("https://github.com/zerosize-audio/tbd-16#readme");
+        Some("https://github.com/zerosize-audio/zs-16#readme");
     const CLAP_SUPPORT_URL: Option<&'static str> =
-        Some("https://github.com/zerosize-audio/tbd-16/issues");
+        Some("https://github.com/zerosize-audio/zs-16/issues");
     const CLAP_FEATURES: &'static [ClapFeature] = &[
         ClapFeature::Instrument,
         ClapFeature::Synthesizer,
