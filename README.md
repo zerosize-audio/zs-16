@@ -127,6 +127,8 @@ Click and drag on the panel, or use the keyboard.
 | `Esc` | back out of the current menu |
 | `F12` | show and change the keys |
 
+The [keyboard guide](docs/keyboard.md) has the full layout, key combinations, how to change keys and the `keymap.json` format.
+
 Press `F12` to see every control's keys on the panel. To change one, click the control (click the screen for Back) and press the new key; press more keys to add them. `Backspace` removes a control's keys, and `Backspace` twice with nothing selected restores the defaults. `Esc` or `F12` closes the overlay. Changes apply to every project and are saved in `keymap.json` next to the `user` folder (on Linux, `~/.zs-16/keymap.json`). On Mac laptops the function keys may need `fn`.
 
 **Loading files.** Use FUNC 1 or drop a file onto the panel. On macOS, right-clicking the panel also opens a menu for browsing presets, kits and samples, saving presets and kits, and loading a WAV. Accepted files: `.tbd` sample ROMs, `.wav` samples, kit, preset and project `.json` files, `*.tbd-fw.json` manifests (see [`examples/`](examples/)), `.uf2` and `.bin` firmware images (their metadata is read and shown), and native DSP modules (`.dylib` / `.so`).
