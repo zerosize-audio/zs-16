@@ -15,6 +15,7 @@ use tiny_skia::{
     Pixmap, Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
 };
 
+use tbd16_core::font::{glyph_5x7, CHAR_ADVANCE};
 use tbd16_core::{ButtonId, HardwareLeds, OledFramebuffer, OLED_H, OLED_W};
 
 use crate::geometry::{
@@ -72,6 +73,18 @@ pub struct PanelFrame<'a> {
     pub hovered_button: Option<ButtonId>,
     pub hovered_encoder: Option<usize>,
     pub pressed_encoder: Option<usize>,
+    /// Key labels drawn over the controls while the key overlay is open (empty otherwise).
+    pub key_badges: &'a [KeyBadge],
+}
+
+/// A key label pinned to a control, centred at `(x_mm, y_mm)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyBadge {
+    pub x_mm: f32,
+    pub y_mm: f32,
+    pub text: String,
+    /// The control being rebound.
+    pub selected: bool,
 }
 
 /// Panel compositor. The chassis (plate, screws, bezel, LED wells) is baked once; each frame
@@ -143,6 +156,10 @@ impl FastHardwareCanvas {
                 f.hovered_encoder == Some(ei),
                 f.pressed_encoder == Some(ei),
             );
+        }
+
+        if !f.key_badges.is_empty() {
+            draw_key_badges(&mut self.frame, self.xf, f.key_badges);
         }
     }
 
@@ -590,6 +607,63 @@ fn draw_oled_pixels(pm: &mut Pixmap, xf: PanelTransform, oled: &OledFramebuffer)
                 let x1 = (vx + (px + 1) as f32 * cell_w).floor().max(x0 + 1.0);
                 if let Some(cr) = Rect::from_xywh(x0, y0, x1 - x0, y1 - y0) {
                     pm.fill_rect(cr, &crisp, Transform::identity(), None);
+                }
+            }
+        }
+    }
+}
+
+/// Dims the panel and draws each badge as a pill with the OLED pixel font inside.
+fn draw_key_badges(pm: &mut Pixmap, xf: PanelTransform, badges: &[KeyBadge]) {
+    let mut dim = Paint::default();
+    dim.set_color_rgba8(8, 10, 14, 120);
+    if let Some(r) = Rect::from_xywh(0.0, 0.0, pm.width() as f32, pm.height() as f32) {
+        pm.fill_rect(r, &dim, Transform::identity(), None);
+    }
+
+    let dot = (xf.mm(0.34)).max(1.0);
+    let pad = dot * 2.0;
+    for b in badges {
+        let chars = b.text.chars().count().max(1);
+        let text_w = (chars * CHAR_ADVANCE - 1) as f32 * dot;
+        let text_h = 7.0 * dot;
+        let w = text_w + pad * 2.0;
+        let h = text_h + pad * 2.0;
+        let x = xf.mm_x(b.x_mm) - w * 0.5;
+        let y = xf.mm_y(b.y_mm) - h * 0.5;
+
+        let mut bg = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        let mut fg = Paint::default();
+        if b.selected {
+            bg.set_color_rgba8(250, 196, 60, 250);
+            fg.set_color_rgba8(20, 20, 24, 255);
+        } else if b.text.is_empty() || b.text == "-" {
+            bg.set_color_rgba8(60, 64, 72, 230);
+            fg.set_color_rgba8(170, 176, 186, 255);
+        } else {
+            bg.set_color_rgba8(240, 242, 245, 245);
+            fg.set_color_rgba8(20, 22, 26, 255);
+        }
+        if let Some(path) = rounded_rect_path(x, y, w, h, h * 0.3) {
+            pm.fill_path(&path, &bg, FillRule::Winding, Transform::identity(), None);
+        }
+        for (i, ch) in b.text.chars().enumerate() {
+            let x0 = x + pad + (i * CHAR_ADVANCE) as f32 * dot;
+            for (col, bits) in glyph_5x7(ch).iter().enumerate() {
+                for row in 0..7 {
+                    if (bits >> row) & 1 != 0 {
+                        if let Some(r) = Rect::from_xywh(
+                            x0 + col as f32 * dot,
+                            y + pad + row as f32 * dot,
+                            dot,
+                            dot,
+                        ) {
+                            pm.fill_rect(r, &fg, Transform::identity(), None);
+                        }
+                    }
                 }
             }
         }

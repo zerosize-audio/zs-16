@@ -22,8 +22,11 @@ typedef struct Tbd16ViewCallbacks {
     void (*on_mouse_drag)(void *user_data, float nx, float ny);
     void (*on_mouse_up)(void *user_data);
     void (*on_scroll)(void *user_data, float nx, float ny, float delta_y);
+    // A key went down or up. key_code is the macOS virtual key code (a physical position);
+    // modifier keys arrive here too, one per side. Auto-repeats are not sent.
     void (*on_key)(void *user_data, uint16_t key_code, int32_t is_down);
-    void (*on_modifiers)(void *user_data, int32_t shift_down, int32_t alt_down);
+    // The view lost keyboard focus: key-up events will not arrive for keys still held.
+    void (*on_focus_lost)(void *user_data);
     void (*on_file_drop)(void *user_data, const char *utf8_path);
     void (*on_menu_action)(void *user_data, int32_t action_id);
 } Tbd16ViewCallbacks;
@@ -33,11 +36,26 @@ typedef struct Tbd16ViewCallbacks {
     NSTimer *_timer;
     NSTrackingArea *_trackingArea;
     CGColorSpaceRef _colorSpace;
+    // Device-dependent modifier bits (left/right Shift, Option, Control, Command) last reported.
+    NSUInteger _modBits;
+    __weak NSWindow *_observedWindow;
 }
 - (instancetype)initWithFrame:(NSRect)frame callbacks:(Tbd16ViewCallbacks)cb;
 - (void)teardown;
 - (void)presentFrameIfNeeded;
 @end
+
+// Device-dependent modifier bits (IOKit's NX_DEVICE*KEYMASK) and their virtual key codes.
+static const struct { NSUInteger bit; uint16_t key_code; } kModifierKeys[] = {
+    {0x00000002, 56}, // left Shift
+    {0x00000004, 60}, // right Shift
+    {0x00000020, 58}, // left Option
+    {0x00000040, 61}, // right Option
+    {0x00000001, 59}, // left Control
+    {0x00002000, 62}, // right Control
+    {0x00000008, 55}, // left Command
+    {0x00000010, 54}, // right Command
+};
 
 @implementation Tbd16HostView
 
@@ -83,6 +101,7 @@ typedef struct Tbd16ViewCallbacks {
 }
 
 - (void)teardown {
+    [self stopObservingWindow];
     if (_timer) {
         [_timer invalidate];
         _timer = nil;
@@ -96,6 +115,48 @@ typedef struct Tbd16ViewCallbacks {
 
 - (BOOL)acceptsFirstResponder {
     return YES;
+}
+
+- (BOOL)resignFirstResponder {
+    KEEP_SELF_ALIVE;
+    [self reportFocusLost];
+    return [super resignFirstResponder];
+}
+
+- (void)reportFocusLost {
+    _modBits = 0;
+    if (!_cb.user_data || !_cb.on_focus_lost) return;
+    _cb.on_focus_lost(_cb.user_data);
+    [self presentFrameIfNeeded];
+}
+
+- (void)stopObservingWindow {
+    NSWindow *w = _observedWindow;
+    if (w) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                        name:NSWindowDidResignKeyNotification
+                                                      object:w];
+        _observedWindow = nil;
+    }
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self stopObservingWindow];
+    NSWindow *w = self.window;
+    if (w) {
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(windowDidResignKey:)
+                                                     name:NSWindowDidResignKeyNotification
+                                                   object:w];
+        _observedWindow = w;
+    }
+}
+
+- (void)windowDidResignKey:(NSNotification *)note {
+    KEEP_SELF_ALIVE;
+    (void)note;
+    [self reportFocusLost];
 }
 
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
@@ -176,12 +237,19 @@ typedef struct Tbd16ViewCallbacks {
     [self presentFrameIfNeeded];
 }
 
+// Reports each modifier key whose state differs from the last report. Called on every event,
+// so a modifier held down before the view had focus is picked up on the first click.
 - (void)syncModifiersFromEvent:(NSEvent *)event {
-    if (!_cb.user_data || !_cb.on_modifiers) return;
-    NSEventModifierFlags flags = event.modifierFlags;
-    int32_t shift_down = (flags & NSEventModifierFlagShift) ? 1 : 0;
-    int32_t alt_down = (flags & NSEventModifierFlagOption) ? 1 : 0;
-    _cb.on_modifiers(_cb.user_data, shift_down, alt_down);
+    if (!_cb.user_data || !_cb.on_key) return;
+    NSUInteger bits = event.modifierFlags & 0x207F;
+    NSUInteger changed = bits ^ _modBits;
+    if (!changed) return;
+    _modBits = bits;
+    for (size_t i = 0; i < sizeof(kModifierKeys) / sizeof(kModifierKeys[0]); i++) {
+        if (changed & kModifierKeys[i].bit) {
+            _cb.on_key(_cb.user_data, kModifierKeys[i].key_code, (bits & kModifierKeys[i].bit) ? 1 : 0);
+        }
+    }
 }
 
 - (void)mouseDown:(NSEvent *)event {
@@ -299,12 +367,15 @@ typedef struct Tbd16ViewCallbacks {
         return;
     }
     [self syncModifiersFromEvent:event];
-    uint16_t kc = event.keyCode;
-    // Key repeat only for the arrow keys (D-pad), 123-126.
-    if (event.isARepeat && (kc < 123 || kc > 126)) {
+    // Command shortcuts belong to the host.
+    if (event.modifierFlags & NSEventModifierFlagCommand) {
+        [super keyDown:event];
         return;
     }
-    _cb.on_key(_cb.user_data, kc, 1);
+    if (event.isARepeat) {
+        return;
+    }
+    _cb.on_key(_cb.user_data, event.keyCode, 1);
     [self presentFrameIfNeeded];
 }
 

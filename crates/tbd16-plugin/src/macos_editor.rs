@@ -19,7 +19,7 @@ use std::sync::Arc;
 use nih_plug::prelude::*;
 use parking_lot::Mutex;
 
-use tbd16_core::{ButtonId, EncoderId, Tbd16Runtime, UiAction};
+use tbd16_core::{Tbd16Runtime, UiAction};
 use tbd16_ui::{Tbd16HardwareController, UiInputEvent, EDITOR_HEIGHT, EDITOR_WIDTH};
 
 use crate::editor_common;
@@ -34,7 +34,7 @@ struct Tbd16ViewCallbacks {
     on_mouse_up: extern "C" fn(*mut c_void),
     on_scroll: extern "C" fn(*mut c_void, f32, f32, f32),
     on_key: extern "C" fn(*mut c_void, u16, i32),
-    on_modifiers: extern "C" fn(*mut c_void, i32, i32),
+    on_focus_lost: extern "C" fn(*mut c_void),
     on_file_drop: extern "C" fn(*mut c_void, *const c_char),
     on_menu_action: extern "C" fn(*mut c_void, i32),
 }
@@ -57,8 +57,6 @@ struct ViewState {
 
 struct UiState {
     controller: Tbd16HardwareController,
-    shift_down: bool,
-    alt_down: bool,
 }
 
 impl ViewState {
@@ -113,14 +111,6 @@ fn enter<R: Default>(user_data: *mut c_void, f: impl FnOnce(&ViewState) -> R) ->
         nih_error!("ZS-16 editor callback panicked");
         R::default()
     })
-}
-
-fn press_or_release(b: ButtonId, pressed: bool) -> UiInputEvent {
-    if pressed {
-        UiInputEvent::ButtonPress(b)
-    } else {
-        UiInputEvent::ButtonRelease(b)
-    }
 }
 
 extern "C" fn cb_on_tick(
@@ -183,103 +173,126 @@ extern "C" fn cb_on_scroll(user_data: *mut c_void, nx: f32, ny: f32, delta_y: f3
     })
 }
 
-extern "C" fn cb_on_modifiers(user_data: *mut c_void, shift_down: i32, alt_down: i32) {
-    let (shift, alt) = (shift_down != 0, alt_down != 0);
+extern "C" fn cb_on_focus_lost(user_data: *mut c_void) {
     enter(user_data, |state| {
-        state.with_ui(|ui| {
-            let mut events = Vec::new();
-            if shift != ui.shift_down {
-                ui.shift_down = shift;
-                ui.controller.set_button_visual(ButtonId::Shift, shift);
-                events.push(press_or_release(ButtonId::Shift, shift));
-            }
-            if alt != ui.alt_down {
-                ui.alt_down = alt;
-                ui.controller.set_button_visual(ButtonId::Hyper, alt);
-                events.push(press_or_release(ButtonId::Hyper, alt));
-            }
-            events
-        })
-    })
-}
-
-/// F3–F6 push encoders 1–4.
-fn encoder_for_key(key_code: u16) -> Option<(usize, EncoderId)> {
-    match key_code {
-        99 => Some((0, EncoderId::Knob1)),
-        118 => Some((1, EncoderId::Knob2)),
-        96 => Some((2, EncoderId::Knob3)),
-        97 => Some((3, EncoderId::Knob4)),
-        _ => None,
-    }
-}
-
-/// macOS virtual key codes for the panel buttons. Shift and Option arrive separately as
-/// modifier changes (SHIFT and HYPER).
-fn button_for_key(key_code: u16) -> Option<ButtonId> {
-    Some(match key_code {
-        49 => ButtonId::Play,        // Space
-        15 => ButtonId::Rec,         // R (Option+R: sample the audio input)
-        126 => ButtonId::Up,         // ↑
-        125 => ButtonId::Down,       // ↓
-        123 => ButtonId::Left,       // ←
-        124 => ButtonId::Right,      // →
-        122 | 33 => ButtonId::Func1, // F1 or [ : project menu (Shift: CTAG plugin browser)
-        120 | 30 => ButtonId::Func2, // F2 or ] : global sound
-        7 => ButtonId::Func3,        // X: 'x' button, cycle Sound / Mix / Params (Shift: presets)
-        16 => ButtonId::Func4,       // Y: 'y' button, pattern select (Shift: track kits)
-        0 | 36 => ButtonId::Func5,   // A or Return: 'a' button
-        11 => ButtonId::Func6,       // B: 'b' button
-        // Steps 1–8 on the number row.
-        18 => ButtonId::Step(0),
-        19 => ButtonId::Step(1),
-        20 => ButtonId::Step(2),
-        21 => ButtonId::Step(3),
-        23 => ButtonId::Step(4),
-        22 => ButtonId::Step(5),
-        26 => ButtonId::Step(6),
-        28 => ButtonId::Step(7),
-        // Steps 9–16 on S D F G H J K L.
-        1 => ButtonId::Step(8),
-        2 => ButtonId::Step(9),
-        3 => ButtonId::Step(10),
-        5 => ButtonId::Step(11),
-        4 => ButtonId::Step(12),
-        38 => ButtonId::Step(13),
-        40 => ButtonId::Step(14),
-        37 => ButtonId::Step(15),
-        _ => return None,
+        state.with_ui(|ui| ui.controller.release_all_keys())
     })
 }
 
 extern "C" fn cb_on_key(user_data: *mut c_void, key_code: u16, is_down: i32) {
-    const ESCAPE: u16 = 53;
-    let pressed = is_down != 0;
+    let Some(code) = w3c_code(key_code) else {
+        return;
+    };
     enter(user_data, |state| {
-        state.with_ui(|ui| {
-            if key_code == ESCAPE {
-                return if pressed {
-                    vec![UiInputEvent::Escape]
-                } else {
-                    Vec::new()
-                };
-            }
-            if let Some((idx, id)) = encoder_for_key(key_code) {
-                ui.controller.set_encoder_visual(pressed.then_some(idx));
-                return if pressed {
-                    vec![UiInputEvent::EncoderClick(id)]
-                } else {
-                    Vec::new()
-                };
-            }
-            match button_for_key(key_code) {
-                Some(b) => {
-                    ui.controller.set_button_visual(b, pressed);
-                    vec![press_or_release(b, pressed)]
-                }
-                None => Vec::new(),
-            }
-        })
+        state.with_ui(|ui| ui.controller.on_key(code, is_down != 0))
+    })
+}
+
+/// macOS virtual key code (a physical key position) to its W3C `KeyboardEvent.code` name.
+fn w3c_code(key_code: u16) -> Option<&'static str> {
+    Some(match key_code {
+        0 => "KeyA",
+        1 => "KeyS",
+        2 => "KeyD",
+        3 => "KeyF",
+        4 => "KeyH",
+        5 => "KeyG",
+        6 => "KeyZ",
+        7 => "KeyX",
+        8 => "KeyC",
+        9 => "KeyV",
+        10 => "IntlBackslash",
+        11 => "KeyB",
+        12 => "KeyQ",
+        13 => "KeyW",
+        14 => "KeyE",
+        15 => "KeyR",
+        16 => "KeyY",
+        17 => "KeyT",
+        18 => "Digit1",
+        19 => "Digit2",
+        20 => "Digit3",
+        21 => "Digit4",
+        22 => "Digit6",
+        23 => "Digit5",
+        24 => "Equal",
+        25 => "Digit9",
+        26 => "Digit7",
+        27 => "Minus",
+        28 => "Digit8",
+        29 => "Digit0",
+        30 => "BracketRight",
+        31 => "KeyO",
+        32 => "KeyU",
+        33 => "BracketLeft",
+        34 => "KeyI",
+        35 => "KeyP",
+        36 => "Enter",
+        37 => "KeyL",
+        38 => "KeyJ",
+        39 => "Quote",
+        40 => "KeyK",
+        41 => "Semicolon",
+        42 => "Backslash",
+        43 => "Comma",
+        44 => "Slash",
+        45 => "KeyN",
+        46 => "KeyM",
+        47 => "Period",
+        48 => "Tab",
+        49 => "Space",
+        50 => "Backquote",
+        51 => "Backspace",
+        53 => "Escape",
+        54 => "MetaRight",
+        55 => "MetaLeft",
+        56 => "ShiftLeft",
+        58 => "AltLeft",
+        59 => "ControlLeft",
+        60 => "ShiftRight",
+        61 => "AltRight",
+        62 => "ControlRight",
+        65 => "NumpadDecimal",
+        67 => "NumpadMultiply",
+        69 => "NumpadAdd",
+        71 => "NumLock",
+        75 => "NumpadDivide",
+        76 => "NumpadEnter",
+        78 => "NumpadSubtract",
+        81 => "NumpadEqual",
+        82 => "Numpad0",
+        83 => "Numpad1",
+        84 => "Numpad2",
+        85 => "Numpad3",
+        86 => "Numpad4",
+        87 => "Numpad5",
+        88 => "Numpad6",
+        89 => "Numpad7",
+        91 => "Numpad8",
+        92 => "Numpad9",
+        96 => "F5",
+        97 => "F6",
+        98 => "F7",
+        99 => "F3",
+        100 => "F8",
+        101 => "F9",
+        103 => "F11",
+        109 => "F10",
+        111 => "F12",
+        114 => "Insert",
+        115 => "Home",
+        116 => "PageUp",
+        117 => "Delete",
+        118 => "F4",
+        119 => "End",
+        120 => "F2",
+        121 => "PageDown",
+        122 => "F1",
+        123 => "ArrowLeft",
+        124 => "ArrowRight",
+        125 => "ArrowDown",
+        126 => "ArrowUp",
+        _ => return None,
     })
 }
 
@@ -362,9 +375,7 @@ impl Editor for MacosTbd16Editor {
         let state = Rc::into_raw(Rc::new(ViewState {
             runtime: self.runtime.clone(),
             ui: RefCell::new(UiState {
-                controller: Tbd16HardwareController::new(),
-                shift_down: false,
-                alt_down: false,
+                controller: Tbd16HardwareController::with_user_keymap(),
             }),
             dialog_open: Cell::new(false),
         }));
@@ -380,7 +391,7 @@ impl Editor for MacosTbd16Editor {
                     on_mouse_up: cb_on_mouse_up,
                     on_scroll: cb_on_scroll,
                     on_key: cb_on_key,
-                    on_modifiers: cb_on_modifiers,
+                    on_focus_lost: cb_on_focus_lost,
                     on_file_drop: cb_on_file_drop,
                     on_menu_action: cb_on_menu_action,
                 };

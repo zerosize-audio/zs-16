@@ -7,6 +7,7 @@ members = [
     "crates/tbd16-plugin",
     "xtask",
 ]
+exclude = ["vendor/egui-baseview"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,3 +22,8 @@ strip = "symbols"
 inherits = "release"
 debug = true
 strip = "none"
+
+# egui-baseview with one change: it passes physical key codes to the editor, so the keyboard
+# layout follows key positions. See vendor/egui-baseview/ZS16-PATCH.md.
+[patch."https://github.com/BillyDM/egui-baseview.git"]
+egui-baseview = { path = "vendor/egui-baseview" }

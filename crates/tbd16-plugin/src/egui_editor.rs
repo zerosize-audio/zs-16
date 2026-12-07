@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{
-    self, Color32, ColorImage, Key, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2,
+    self, Color32, ColorImage, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2,
 };
 use nih_plug_egui::{create_egui_editor, EguiState};
 use parking_lot::Mutex;
 
-use tbd16_core::{ButtonId, EncoderId, Tbd16Runtime, UiAction};
+use tbd16_core::{Tbd16Runtime, UiAction};
 use tbd16_ui::{Tbd16HardwareController, UiInputEvent, EDITOR_HEIGHT, EDITOR_WIDTH};
 
 use crate::editor_common;
@@ -22,60 +22,17 @@ struct EditorState {
     /// A file dialog asked for last frame. It opens at the start of the next frame, before
     /// egui lays anything out.
     pending_dialog: Option<UiAction>,
-    shift_down: bool,
-    alt_down: bool,
 }
 
-/// F3–F6 push encoders 1–4.
-const ENCODER_KEYS: [(Key, usize, EncoderId); 4] = [
-    (Key::F3, 0, EncoderId::Knob1),
-    (Key::F4, 1, EncoderId::Knob2),
-    (Key::F5, 2, EncoderId::Knob3),
-    (Key::F6, 3, EncoderId::Knob4),
-];
-
-/// The same layout as the macOS editor; see the README's key table.
-const BUTTON_KEYS: [(Key, ButtonId); 31] = [
-    (Key::Space, ButtonId::Play),
-    (Key::R, ButtonId::Rec),
-    (Key::ArrowUp, ButtonId::Up),
-    (Key::ArrowDown, ButtonId::Down),
-    (Key::ArrowLeft, ButtonId::Left),
-    (Key::ArrowRight, ButtonId::Right),
-    (Key::F1, ButtonId::Func1),
-    (Key::OpenBracket, ButtonId::Func1),
-    (Key::F2, ButtonId::Func2),
-    (Key::CloseBracket, ButtonId::Func2),
-    (Key::X, ButtonId::Func3),
-    (Key::Y, ButtonId::Func4),
-    (Key::A, ButtonId::Func5),
-    (Key::Enter, ButtonId::Func5),
-    (Key::B, ButtonId::Func6),
-    (Key::Num1, ButtonId::Step(0)),
-    (Key::Num2, ButtonId::Step(1)),
-    (Key::Num3, ButtonId::Step(2)),
-    (Key::Num4, ButtonId::Step(3)),
-    (Key::Num5, ButtonId::Step(4)),
-    (Key::Num6, ButtonId::Step(5)),
-    (Key::Num7, ButtonId::Step(6)),
-    (Key::Num8, ButtonId::Step(7)),
-    (Key::S, ButtonId::Step(8)),
-    (Key::D, ButtonId::Step(9)),
-    (Key::F, ButtonId::Step(10)),
-    (Key::G, ButtonId::Step(11)),
-    (Key::H, ButtonId::Step(12)),
-    (Key::J, ButtonId::Step(13)),
-    (Key::K, ButtonId::Step(14)),
-    (Key::L, ButtonId::Step(15)),
-];
+/// Where the vendored egui-baseview queues physical key events (`vendor/egui-baseview`, the
+/// `PHYSICAL_KEYS_ID` constant): `(W3C code name, pressed, repeat)`.
+const PHYSICAL_KEYS_ID: &str = "egui_baseview_physical_keys";
 
 pub fn create_cross_platform_editor(runtime: Arc<Mutex<Tbd16Runtime>>) -> Option<Box<dyn Editor>> {
     let state = EditorState {
-        controller: Tbd16HardwareController::new(),
+        controller: Tbd16HardwareController::with_user_keymap(),
         tex: None,
         pending_dialog: None,
-        shift_down: false,
-        alt_down: false,
     };
 
     create_egui_editor(
@@ -111,20 +68,12 @@ fn dispatch(runtime: &Mutex<Tbd16Runtime>, st: &mut EditorState, events: Vec<UiI
     }
 }
 
-fn press_or_release(b: ButtonId, pressed: bool) -> UiInputEvent {
-    if pressed {
-        UiInputEvent::ButtonPress(b)
-    } else {
-        UiInputEvent::ButtonRelease(b)
-    }
-}
-
 fn keyboard_and_drop_events(
     ctx: &egui::Context,
     st: &mut EditorState,
     events: &mut Vec<UiInputEvent>,
 ) {
-    ctx.input(|i| {
+    let focus_lost = ctx.input(|i| {
         events.extend(
             i.raw
                 .dropped_files
@@ -132,44 +81,23 @@ fn keyboard_and_drop_events(
                 .filter_map(|f| f.path.clone())
                 .map(UiInputEvent::LoadFile),
         );
-
-        // Shift and Alt act as the panel's SHIFT and HYPER buttons.
-        if i.modifiers.shift != st.shift_down {
-            st.shift_down = i.modifiers.shift;
-            st.controller
-                .set_button_visual(ButtonId::Shift, st.shift_down);
-            events.push(press_or_release(ButtonId::Shift, st.shift_down));
-        }
-        if i.modifiers.alt != st.alt_down {
-            st.alt_down = i.modifiers.alt;
-            st.controller
-                .set_button_visual(ButtonId::Hyper, st.alt_down);
-            events.push(press_or_release(ButtonId::Hyper, st.alt_down));
-        }
-
-        if i.key_pressed(Key::Escape) {
-            events.push(UiInputEvent::Escape);
-        }
-        for (key, idx, id) in ENCODER_KEYS {
-            if i.key_pressed(key) {
-                st.controller.set_encoder_visual(Some(idx));
-                events.push(UiInputEvent::EncoderClick(id));
-            }
-            if i.key_released(key) {
-                st.controller.set_encoder_visual(None);
-            }
-        }
-        for (key, b) in BUTTON_KEYS {
-            if i.key_pressed(key) {
-                st.controller.set_button_visual(b, true);
-                events.push(UiInputEvent::ButtonPress(b));
-            }
-            if i.key_released(key) {
-                st.controller.set_button_visual(b, false);
-                events.push(UiInputEvent::ButtonRelease(b));
-            }
-        }
+        i.raw
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::WindowFocused(false)))
     });
+
+    let keys: Vec<(String, bool, bool)> = ctx
+        .data_mut(|d| d.remove_temp(egui::Id::new(PHYSICAL_KEYS_ID)))
+        .unwrap_or_default();
+    for (code, pressed, repeat) in keys {
+        if !repeat {
+            events.extend(st.controller.on_key(&code, pressed));
+        }
+    }
+    if focus_lost {
+        events.extend(st.controller.release_all_keys());
+    }
 }
 
 fn update_texture(ctx: &egui::Context, runtime: &Mutex<Tbd16Runtime>, st: &mut EditorState) {

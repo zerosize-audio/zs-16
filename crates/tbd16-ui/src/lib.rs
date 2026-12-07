@@ -1,14 +1,21 @@
 pub mod geometry;
+pub mod key_overlay;
+pub mod keymap;
 pub mod renderer;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tbd16_core::{ButtonId, EncoderId, Tbd16Runtime, UiAction, UiRenderSnapshot};
 
 use crate::geometry::{all_step_buttons, AUX_BUTTONS_MM, ENCODERS_MM, PANEL_W_MM};
+use crate::key_overlay::{KeyOverlay, OverlayOutcome};
+use crate::keymap::{Control, Keymap, OVERLAY_KEY};
 use crate::renderer::{FastHardwareCanvas, PanelFrame, FRAME_MARGIN_RATIO};
+
+/// Holding an encoder push this long gives a long press instead of a click.
+pub const LONG_PRESS: Duration = Duration::from_millis(500);
 
 /// Editor window size in logical pixels (the panel is square).
 pub const EDITOR_WIDTH: u32 = 600;
@@ -55,9 +62,18 @@ pub struct Tbd16HardwareController {
     canvas: FastHardwareCanvas,
     pub last_snapshot: UiRenderSnapshot,
     mouse_pressed_buttons: HashSet<ButtonId>,
-    key_pressed_buttons: HashSet<ButtonId>,
+    /// Keys held down, with the control each pushed when it went down (so rebinding a held key
+    /// still releases what it pressed).
+    held_keys: HashMap<String, Control>,
+    /// When each encoder's key push started.
+    key_encoder_down: [Option<Instant>; 4],
     active_drag_encoder: Option<ActiveEncoderDrag>,
-    key_pressed_encoder: Option<usize>,
+    keymap: Keymap,
+    /// Where rebinding saves the keymap; `None` keeps changes in memory (tests).
+    keymap_path: Option<PathBuf>,
+    /// Why the saved keymap could not be loaded, shown when the overlay opens.
+    keymap_notice: Option<String>,
+    overlay: Option<KeyOverlay>,
     hovered_button: Option<ButtonId>,
     hovered_encoder: Option<usize>,
     dirty: bool,
@@ -76,13 +92,59 @@ impl Tbd16HardwareController {
             canvas: FastHardwareCanvas::new(CANVAS_PX),
             last_snapshot: UiRenderSnapshot::default(),
             mouse_pressed_buttons: HashSet::new(),
-            key_pressed_buttons: HashSet::new(),
+            held_keys: HashMap::new(),
+            key_encoder_down: [None; 4],
             active_drag_encoder: None,
-            key_pressed_encoder: None,
+            keymap: Keymap::default(),
+            keymap_path: None,
+            keymap_notice: None,
+            overlay: None,
             hovered_button: None,
             hovered_encoder: None,
             dirty: true,
             has_rendered_once: false,
+        }
+    }
+
+    /// A controller using the keymap saved in the user data folder (see `Keymap::default_path`).
+    pub fn with_user_keymap() -> Self {
+        let path = Keymap::default_path();
+        let (keymap, notice) = Keymap::load(&path);
+        Self {
+            keymap,
+            keymap_path: Some(path),
+            keymap_notice: notice,
+            ..Self::new()
+        }
+    }
+
+    pub fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    pub fn overlay_open(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Opens or closes the key overlay. Opening releases every held key.
+    pub fn toggle_overlay(&mut self) -> Vec<UiInputEvent> {
+        self.dirty = true;
+        if self.overlay.take().is_some() {
+            return Vec::new();
+        }
+        let mut events = self.release_all_keys();
+        events.extend(self.release_mouse());
+        self.overlay = Some(KeyOverlay::new(self.keymap_notice.take()));
+        events
+    }
+
+    fn save_keymap(&mut self) {
+        if let Some(path) = &self.keymap_path {
+            if let Err(e) = self.keymap.save(path) {
+                if let Some(ov) = &mut self.overlay {
+                    ov.message = Some(format!("Save failed: {e}"));
+                }
+            }
         }
     }
 
@@ -115,29 +177,124 @@ impl Tbd16HardwareController {
         }
     }
 
-    /// Updates visual button-depressed state for keyboard shortcuts (SHIFT, HYPER, steps, etc.)
-    pub fn set_button_visual(&mut self, bid: ButtonId, pressed: bool) {
-        let changed = if pressed {
-            self.key_pressed_buttons.insert(bid)
-        } else {
-            self.key_pressed_buttons.remove(&bid)
-        };
-        if changed {
-            self.dirty = true;
-        }
+    fn key_holds_button(&self, bid: ButtonId) -> bool {
+        self.held_keys.values().any(|c| *c == Control::button(bid))
     }
 
-    /// Updates visual encoder-depressed state for keyboard encoder clicks (F3-F6)
-    pub fn set_encoder_visual(&mut self, idx: Option<usize>) {
-        if self.key_pressed_encoder != idx {
-            self.key_pressed_encoder = idx;
+    fn key_holds(&self, control: Control) -> bool {
+        self.held_keys.values().any(|c| *c == control)
+    }
+
+    /// A key went down (`pressed`) or up. `code` is the W3C physical key name. Repeats of a held
+    /// key are ignored, so callers can pass auto-repeat events through unfiltered.
+    /// F12 opens the key overlay instead.
+    pub fn on_key(&mut self, code: &str, pressed: bool) -> Vec<UiInputEvent> {
+        self.on_key_at(code, pressed, Instant::now())
+    }
+
+    fn on_key_at(&mut self, code: &str, pressed: bool, now: Instant) -> Vec<UiInputEvent> {
+        let mut events = Vec::new();
+        if self.overlay.is_some() {
+            if pressed {
+                let ov = self.overlay.as_mut().expect("overlay");
+                match ov.on_key_down(&mut self.keymap, code) {
+                    OverlayOutcome::Unchanged => {}
+                    OverlayOutcome::KeymapChanged => self.save_keymap(),
+                    OverlayOutcome::Close => self.overlay = None,
+                }
+                self.dirty = true;
+            }
+            return events;
+        }
+        if pressed && code == OVERLAY_KEY {
+            return self.toggle_overlay();
+        }
+        if pressed {
+            if self.held_keys.contains_key(code) {
+                return events;
+            }
+            let Some(control) = self.keymap.control_for(code) else {
+                return events;
+            };
+            let already = self.key_holds(control);
+            self.held_keys.insert(code.to_string(), control);
+            if already {
+                return events;
+            }
+            match control {
+                Control::Button(b) => {
+                    if !self.mouse_pressed_buttons.contains(&b.id()) {
+                        events.push(UiInputEvent::ButtonPress(b.id()));
+                    }
+                }
+                Control::EncoderPush(i) => self.key_encoder_down[i as usize] = Some(now),
+                Control::Back => events.push(UiInputEvent::Escape),
+            }
+            self.dirty = true;
+        } else {
+            let Some(control) = self.held_keys.remove(code) else {
+                return events;
+            };
+            if self.key_holds(control) {
+                return events;
+            }
+            match control {
+                Control::Button(b) => {
+                    if !self.mouse_pressed_buttons.contains(&b.id()) {
+                        events.push(UiInputEvent::ButtonRelease(b.id()));
+                    }
+                }
+                Control::EncoderPush(i) => {
+                    if let Some(t) = self.key_encoder_down[i as usize].take() {
+                        let id = Control::encoder_id(i);
+                        events.push(if now.saturating_duration_since(t) >= LONG_PRESS {
+                            UiInputEvent::EncoderLongPress(id)
+                        } else {
+                            UiInputEvent::EncoderClick(id)
+                        });
+                    }
+                }
+                Control::Back => {}
+            }
             self.dirty = true;
         }
+        events
+    }
+
+    /// Releases every held key without firing encoder pushes, e.g. when the window loses focus
+    /// and key-up events will not arrive.
+    pub fn release_all_keys(&mut self) -> Vec<UiInputEvent> {
+        let mut events = Vec::new();
+        let mut released: Vec<ButtonId> = Vec::new();
+        for (_, control) in self.held_keys.drain() {
+            if let Control::Button(b) = control {
+                let bid = b.id();
+                if !released.contains(&bid) && !self.mouse_pressed_buttons.contains(&bid) {
+                    released.push(bid);
+                    events.push(UiInputEvent::ButtonRelease(bid));
+                }
+            }
+        }
+        if self.key_encoder_down.iter().any(Option::is_some) || !events.is_empty() {
+            self.dirty = true;
+        }
+        self.key_encoder_down = [None; 4];
+        events
+    }
+
+    /// Whether any key is held down.
+    pub fn keys_held(&self) -> bool {
+        !self.held_keys.is_empty()
     }
 
     pub fn on_mouse_down(&mut self, nx: f32, ny: f32, _click_count: i32) -> Vec<UiInputEvent> {
         let mut events = Vec::new();
         let (mx, my) = Self::norm_to_mm(nx, ny);
+        if let Some(ov) = &mut self.overlay {
+            ov.select(key_overlay::control_at(mx, my));
+            self.dirty = true;
+            return events;
+        }
         if let Some(eidx) = hit_test_encoder(mx, my) {
             let id = ENCODERS_MM[eidx].id;
             // Start press on encoder: release without dragging fires click (<500ms) or long-press (>=500ms)!
@@ -155,7 +312,9 @@ impl Tbd16HardwareController {
             self.dirty = true;
         } else if let Some(bid) = hit_test_button(mx, my) {
             if self.mouse_pressed_buttons.insert(bid) {
-                events.push(UiInputEvent::ButtonPress(bid));
+                if !self.key_holds_button(bid) {
+                    events.push(UiInputEvent::ButtonPress(bid));
+                }
                 self.dirty = true;
             }
         }
@@ -189,11 +348,26 @@ impl Tbd16HardwareController {
         events
     }
 
+    /// Lets go of whatever the mouse holds without firing an encoder push.
+    fn release_mouse(&mut self) -> Vec<UiInputEvent> {
+        if self.active_drag_encoder.take().is_some() {
+            self.dirty = true;
+        }
+        let mut events = Vec::new();
+        for bid in std::mem::take(&mut self.mouse_pressed_buttons) {
+            if !self.key_holds_button(bid) {
+                events.push(UiInputEvent::ButtonRelease(bid));
+            }
+            self.dirty = true;
+        }
+        events
+    }
+
     pub fn on_mouse_up(&mut self) -> Vec<UiInputEvent> {
         let mut events = Vec::new();
         if let Some(drag) = self.active_drag_encoder.take() {
             if !drag.dragged {
-                if drag.pressed_at.elapsed() >= Duration::from_millis(500) {
+                if drag.pressed_at.elapsed() >= LONG_PRESS {
                     events.push(UiInputEvent::EncoderLongPress(drag.id));
                 } else {
                     events.push(UiInputEvent::EncoderClick(drag.id));
@@ -202,8 +376,8 @@ impl Tbd16HardwareController {
             self.dirty = true;
         }
         if !self.mouse_pressed_buttons.is_empty() {
-            for bid in self.mouse_pressed_buttons.drain() {
-                if !self.key_pressed_buttons.contains(&bid) {
+            for bid in std::mem::take(&mut self.mouse_pressed_buttons) {
+                if !self.key_holds_button(bid) {
                     events.push(UiInputEvent::ButtonRelease(bid));
                 }
             }
@@ -214,6 +388,9 @@ impl Tbd16HardwareController {
 
     pub fn on_scroll(&mut self, nx: f32, ny: f32, delta_y: f32) -> Vec<UiInputEvent> {
         let mut events = Vec::new();
+        if self.overlay.is_some() {
+            return events;
+        }
         let (mx, my) = Self::norm_to_mm(nx, ny);
         if let Some(eidx) = hit_test_encoder(mx, my) {
             let steps = if delta_y > 0.1 {
@@ -256,19 +433,27 @@ impl Tbd16HardwareController {
             .active_drag_encoder
             .filter(|d| !d.dragged)
             .map(|d| d.idx)
-            .or(self.key_pressed_encoder);
+            .or_else(|| self.key_encoder_down.iter().position(Option::is_some));
 
         let mut combined_pressed = self.mouse_pressed_buttons.clone();
-        combined_pressed.extend(self.key_pressed_buttons.iter().copied());
+        combined_pressed.extend(self.held_keys.values().filter_map(|c| match c {
+            Control::Button(b) => Some(b.id()),
+            _ => None,
+        }));
 
+        let (overlay_oled, badges) = match &self.overlay {
+            Some(ov) => (Some(ov.oled(&self.keymap)), ov.badges(&self.keymap)),
+            None => (None, Vec::new()),
+        };
         self.canvas.composite(&PanelFrame {
-            oled: &self.last_snapshot.oled,
+            oled: overlay_oled.as_ref().unwrap_or(&self.last_snapshot.oled),
             leds: &self.last_snapshot.leds,
             encoder_angles: &self.last_snapshot.encoder_angles,
             pressed_buttons: &combined_pressed,
             hovered_button: self.hovered_button,
             hovered_encoder: self.hovered_encoder,
             pressed_encoder,
+            key_badges: &badges,
         });
         self.dirty = false;
         self.has_rendered_once = true;
@@ -352,6 +537,7 @@ pub fn render_panel_png(
         hovered_button: None,
         hovered_encoder: None,
         pressed_encoder: None,
+        key_badges: &[],
     });
     canvas.save_png(output_path)
 }
@@ -407,7 +593,11 @@ mod tests {
     #[test]
     fn keyboard_shift_stays_held_across_mouse_clicks() {
         let mut ctrl = Tbd16HardwareController::new();
-        ctrl.set_button_visual(ButtonId::Shift, true);
+        let down = ctrl.on_key("ShiftLeft", true);
+        assert!(matches!(
+            down.as_slice(),
+            [UiInputEvent::ButtonPress(ButtonId::Shift)]
+        ));
 
         // Mouse click on step 0 should not release keyboard Shift
         let step0 = all_step_buttons()[0];
@@ -426,7 +616,134 @@ mod tests {
             "mouse up should only release mouse-pressed Step(0), not keyboard Shift: {:?}",
             up
         );
-        assert!(ctrl.key_pressed_buttons.contains(&ButtonId::Shift));
+        assert!(ctrl.key_holds_button(ButtonId::Shift));
+    }
+
+    #[test]
+    fn keys_press_and_release_buttons_and_ignore_repeats() {
+        let mut ctrl = Tbd16HardwareController::new();
+        let mut ev = ctrl.on_key("ShiftLeft", true);
+        ev.extend(ctrl.on_key("Digit3", true));
+        ev.extend(ctrl.on_key("Digit3", true)); // auto-repeat
+        ev.extend(ctrl.on_key("KeyQ", true));
+        ev.extend(ctrl.on_key("Digit3", false));
+        ev.extend(ctrl.on_key("KeyQ", false));
+        ev.extend(ctrl.on_key("ShiftLeft", false));
+        ev.extend(ctrl.on_key("KeyK", true)); // unbound
+        let got: Vec<String> = ev.iter().map(|e| format!("{e:?}")).collect();
+        assert_eq!(
+            got,
+            [
+                "ButtonPress(Shift)",
+                "ButtonPress(Step(2))",
+                "ButtonPress(Step(8))",
+                "ButtonRelease(Step(2))",
+                "ButtonRelease(Step(8))",
+                "ButtonRelease(Shift)",
+            ]
+        );
+        assert!(!ctrl.keys_held());
+    }
+
+    #[test]
+    fn two_keys_on_one_button_press_it_once() {
+        let mut ctrl = Tbd16HardwareController::new();
+        assert_eq!(ctrl.on_key("F1", true).len(), 1);
+        assert!(ctrl.on_key("BracketLeft", true).is_empty());
+        assert!(ctrl.on_key("F1", false).is_empty());
+        assert!(matches!(
+            ctrl.on_key("BracketLeft", false).as_slice(),
+            [UiInputEvent::ButtonRelease(ButtonId::Func1)]
+        ));
+    }
+
+    #[test]
+    fn encoder_keys_click_or_long_press_on_release() {
+        let mut ctrl = Tbd16HardwareController::new();
+        let t0 = Instant::now();
+        assert!(ctrl.on_key_at("KeyS", true, t0).is_empty());
+        let ev = ctrl.on_key_at("KeyS", false, t0 + Duration::from_millis(120));
+        assert!(matches!(
+            ev.as_slice(),
+            [UiInputEvent::EncoderClick(EncoderId::Knob2)]
+        ));
+        ctrl.on_key_at("KeyF", true, t0);
+        let ev = ctrl.on_key_at("KeyF", false, t0 + LONG_PRESS);
+        assert!(matches!(
+            ev.as_slice(),
+            [UiInputEvent::EncoderLongPress(EncoderId::Knob4)]
+        ));
+    }
+
+    #[test]
+    fn escape_goes_back_once_per_press() {
+        let mut ctrl = Tbd16HardwareController::new();
+        assert!(matches!(
+            ctrl.on_key("Escape", true).as_slice(),
+            [UiInputEvent::Escape]
+        ));
+        assert!(ctrl.on_key("Escape", true).is_empty());
+        assert!(ctrl.on_key("Escape", false).is_empty());
+    }
+
+    #[test]
+    fn focus_loss_releases_held_buttons_without_pushing_encoders() {
+        let mut ctrl = Tbd16HardwareController::new();
+        ctrl.on_key("ShiftLeft", true);
+        ctrl.on_key("Digit1", true);
+        ctrl.on_key("KeyA", true);
+        let mut ev: Vec<String> = ctrl
+            .release_all_keys()
+            .iter()
+            .map(|e| format!("{e:?}"))
+            .collect();
+        ev.sort();
+        assert_eq!(ev, ["ButtonRelease(Shift)", "ButtonRelease(Step(0))"]);
+        assert!(ctrl.on_key("KeyA", false).is_empty());
+        assert!(!ctrl.keys_held());
+    }
+
+    #[test]
+    fn rebinding_a_held_key_still_releases_what_it_pressed() {
+        let mut ctrl = Tbd16HardwareController::new();
+        ctrl.on_key("Space", true);
+        ctrl.keymap.bind("Space", Control::button(ButtonId::Rec));
+        assert!(matches!(
+            ctrl.on_key("Space", false).as_slice(),
+            [UiInputEvent::ButtonRelease(ButtonId::Play)]
+        ));
+    }
+
+    #[test]
+    fn f12_overlay_swallows_keys_and_rebinds() {
+        let mut ctrl = Tbd16HardwareController::new();
+        ctrl.on_key("ShiftLeft", true);
+        let ev = ctrl.on_key("F12", true);
+        assert!(matches!(
+            ev.as_slice(),
+            [UiInputEvent::ButtonRelease(ButtonId::Shift)]
+        ));
+        assert!(ctrl.overlay_open());
+        assert!(ctrl.on_key("ShiftLeft", false).is_empty());
+
+        // Click PLAY, press P: P now pushes PLAY.
+        let play = AUX_BUTTONS_MM
+            .iter()
+            .find(|b| b.id == ButtonId::Play)
+            .unwrap();
+        let (nx, ny) = mm_to_norm(play.x, play.y);
+        assert!(ctrl.on_mouse_down(nx, ny, 1).is_empty());
+        assert!(ctrl.on_mouse_up().is_empty());
+        assert!(ctrl.on_key("KeyP", true).is_empty());
+        assert!(ctrl.on_key("KeyP", false).is_empty());
+        assert!(ctrl.render_if_needed(None).is_some());
+
+        ctrl.on_key("F12", true);
+        assert!(!ctrl.overlay_open());
+        assert!(matches!(
+            ctrl.on_key("KeyP", true).as_slice(),
+            [UiInputEvent::ButtonPress(ButtonId::Play)]
+        ));
     }
 
     #[test]
