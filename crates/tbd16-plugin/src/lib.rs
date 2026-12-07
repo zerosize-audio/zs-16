@@ -64,6 +64,10 @@ pub struct Tbd16Params {
 
     #[id = "midi_out_all"]
     pub midi_out_all: BoolParam,
+
+    /// Channel (1-16) of the extended NRPN map and the sequencer controls.
+    #[id = "midi_ctrl_ch"]
+    pub midi_control_channel: IntParam,
 }
 
 /// The whole runtime (patterns, kit, mixer, screen) as one persisted JSON string. Saving takes a
@@ -103,6 +107,12 @@ impl Tbd16Params {
             master_drive: percent_param("Master Drive", 0.0),
             host_sync: BoolParam::new("DAW Transport Sync", true),
             midi_out_all: BoolParam::new("MIDI Out All Tracks", false),
+            midi_control_channel: IntParam::new(
+                "MIDI Control Channel",
+                16,
+                IntRange::Linear { min: 1, max: 16 },
+            )
+            .non_automatable(),
         }
     }
 }
@@ -281,6 +291,8 @@ impl Plugin for Tbd16Plugin {
             self.last_midi_out_all = midi_out_all;
             rt.sequencer.midi_out_all_tracks = midi_out_all;
         }
+
+        rt.midi_control_channel = (self.params.midi_control_channel.value() - 1).clamp(0, 15) as u8;
 
         // The standalone app's audio backend reports a transport that is always playing at a
         // fixed tempo, so there the panel's own PLAY button and tempo are in charge.

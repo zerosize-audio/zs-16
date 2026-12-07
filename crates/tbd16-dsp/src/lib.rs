@@ -29,6 +29,9 @@ const MAX_PENDING_MIDI: usize = 8192;
 const MIDI_RESERVED_FOR_RELEASES: usize = 1024;
 /// MIDI bytes handed to one 32-frame native block (CTAG's `ProcessData::midi_bytes` holds 400).
 const MIDI_BYTES_PER_BLOCK: usize = 384;
+/// Private status byte for 14-bit controller values (0xF4 is undefined in MIDI). The C++ side
+/// strips these messages out before the engine parses the rest.
+const CC14_STATUS: u8 = 0xF4;
 
 #[repr(C)]
 struct CtagEngineHandle {
@@ -261,6 +264,42 @@ impl ExternalDspModule {
             );
         }
         sanitize_output(buf);
+    }
+}
+
+fn collect_param_specs(items: &[serde_json::Value], out: &mut Vec<CtagParamSpec>) {
+    for item in items {
+        if let Some(children) = item.get("params").and_then(|v| v.as_array()) {
+            collect_param_specs(children, out);
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let is_bool = item.get("type").and_then(|v| v.as_str()) == Some("bool");
+        let int =
+            |key: &str, default: i64| item.get(key).and_then(|v| v.as_i64()).unwrap_or(default);
+        let (min, max) = if is_bool {
+            (0, 1)
+        } else {
+            (int("min", 0) as i32, int("max", 4095) as i32)
+        };
+        out.push(CtagParamSpec {
+            id: id.to_string(),
+            name: item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(id)
+                .to_string(),
+            min,
+            max,
+            current: int("current", 0) as i32,
+            hint: item
+                .get("hint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
     }
 }
 
@@ -825,41 +864,18 @@ impl CtagEngine {
         unsafe { owned_c_string(ctag_engine_get_params_json(self.raw), "{}") }
     }
 
+    /// Every leaf parameter of the loaded plugin, walking nested groups in order. Booleans
+    /// report a 0..=1 range.
     pub fn get_param_specs(&self) -> Vec<CtagParamSpec> {
         let json = self.get_params_json();
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) else {
             return Vec::new();
         };
-        let Some(params) = val.get("params").and_then(|v| v.as_array()) else {
-            return Vec::new();
-        };
-        params
-            .iter()
-            .filter_map(|item| {
-                let id = item.get("id")?.as_str()?.to_string();
-                let name = item
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&id)
-                    .to_string();
-                let min = item.get("min").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let max = item.get("max").and_then(|v| v.as_i64()).unwrap_or(4095) as i32;
-                let current = item.get("current").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let hint = item
-                    .get("hint")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                Some(CtagParamSpec {
-                    id,
-                    name,
-                    min,
-                    max,
-                    current,
-                    hint,
-                })
-            })
-            .collect()
+        let mut out = Vec::new();
+        if let Some(params) = val.get("params").and_then(|v| v.as_array()) {
+            collect_param_specs(params, &mut out);
+        }
+        out
     }
 
     pub fn get_presets_json(&self) -> String {
@@ -868,11 +884,24 @@ impl CtagEngine {
     }
 
     /// Queues a parameter change; it takes effect at the start of the next 32-frame block (or
-    /// immediately before the next parameter/preset read). Never silences audio.
+    /// immediately before the next parameter/preset read). Never silences audio. Ids shorter
+    /// than 64 bytes are passed without allocating on the Rust side.
     pub fn set_param(&mut self, param_id: &str, value: i32) -> Result<(), String> {
-        let c = CString::new(param_id).map_err(|_| "Invalid param id".to_string())?;
-        // SAFETY: `raw` is valid; `c` is NUL-terminated.
-        let rc = unsafe { ctag_engine_set_param(self.raw, c.as_ptr(), value) };
+        let bytes = param_id.as_bytes();
+        if bytes.contains(&0) {
+            return Err("Invalid param id".to_string());
+        }
+        let mut stack = [0u8; 64];
+        let heap;
+        let ptr = if bytes.len() < stack.len() {
+            stack[..bytes.len()].copy_from_slice(bytes);
+            stack.as_ptr() as *const c_char
+        } else {
+            heap = CString::new(param_id).map_err(|_| "Invalid param id".to_string())?;
+            heap.as_ptr()
+        };
+        // SAFETY: `raw` is valid; `ptr` is NUL-terminated and outlives the call.
+        let rc = unsafe { ctag_engine_set_param(self.raw, ptr, value) };
         if rc != 0 {
             return Err(format!("set_param('{param_id}') failed ({rc})"));
         }
@@ -944,6 +973,19 @@ impl CtagEngine {
         self.pending_midi.push(bytes);
     }
 
+    /// Queues a 14-bit (0..=16383) value for groovebox controller `ctrl` on `channel`, the
+    /// resolution "nrpm" machine parameters take. Ordered with the other queued MIDI.
+    pub fn queue_cc14(&mut self, channel: u8, ctrl: u8, value: u16) {
+        let v = value.min(16383);
+        self.pending_midi.push(&[
+            CC14_STATUS,
+            channel & 0x0F,
+            ctrl & 0x7F,
+            (v >> 7) as u8,
+            (v & 0x7F) as u8,
+        ]);
+    }
+
     pub fn process_block32(
         &mut self,
         buf: &mut [f32; CTAG_BLOCK_FRAMES * 2],
@@ -955,7 +997,19 @@ impl CtagEngine {
     ) {
         let tempo_x100 = (tempo_bpm.clamp(30.0, 300.0) * 100.0).round() as u32;
         if let Some(ext) = &self.external_module {
-            ext.process_block32(buf, cv, trig, midi, tempo_x100);
+            // External modules get plain MIDI only.
+            let mut plain = [0u8; MIDI_BYTES_PER_BLOCK];
+            let mut n = 0;
+            let mut rest = midi;
+            while !rest.is_empty() {
+                let (seg, tail) = rest.split_at(midi_segment_len(rest));
+                rest = tail;
+                if seg[0] != CC14_STATUS && n + seg.len() <= plain.len() {
+                    plain[n..n + seg.len()].copy_from_slice(seg);
+                    n += seg.len();
+                }
+            }
+            ext.process_block32(buf, cv, trig, &plain[..n], tempo_x100);
             return;
         }
         // SAFETY: `raw` is valid; buffer sizes match the C contract (64 floats, 4 floats,
@@ -1120,6 +1174,44 @@ mod tests {
         assert!(
             peak_l > 0.05 && peak_r > 0.05,
             "expected audible output, got L={peak_l} R={peak_r}"
+        );
+    }
+
+    #[test]
+    fn groovebox_param_specs_include_nested_groups() {
+        let eng = CtagEngine::new(None, None).expect("engine create");
+        let specs = eng.get_param_specs();
+        assert!(specs.len() > 600, "got {} specs", specs.len());
+        let lev = specs.iter().find(|p| p.id == "ch1_lev").expect("ch1_lev");
+        assert_eq!((lev.min, lev.max), (0, 4095));
+        let mute = specs.iter().find(|p| p.id == "ch1_mute").expect("ch1_mute");
+        assert_eq!((mute.min, mute.max), (0, 1));
+    }
+
+    #[test]
+    fn cc14_reaches_the_rack_and_leaves_following_midi_intact() {
+        let render = |value: u16| {
+            let mut eng = CtagEngine::new(None, None).expect("engine create");
+            eng.set_track_machine(0, "db", 1.0).expect("set kick");
+            // Kick base frequency is controller 8 on channel 10 (index 9), base CC 0.
+            eng.queue_cc14(9, 8, value);
+            eng.queue_midi(&[0x99, 36, 120]);
+            let mut left = vec![0.0f32; 2048];
+            let mut right = vec![0.0f32; 2048];
+            eng.process_stereo(&mut left, &mut right, &[0.0; 4], &[0; 2], 120.0, 4);
+            left
+        };
+        let low = render(0);
+        let high = render(16383);
+        let peak = |b: &[f32]| b.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        assert!(
+            peak(&low) > 0.01 && peak(&high) > 0.01,
+            "kick must still sound"
+        );
+        let diff: f32 = low.iter().zip(&high).map(|(a, b)| (a - b).abs()).sum();
+        assert!(
+            diff > 1.0,
+            "base frequency must change the sound (diff {diff})"
         );
     }
 

@@ -1,6 +1,7 @@
 pub mod firmware;
 pub mod font;
 pub mod io_jobs;
+pub mod midi_map;
 pub mod oled;
 pub mod sdcard_library;
 pub mod sequencer;

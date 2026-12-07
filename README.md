@@ -109,23 +109,25 @@ Click and drag on the panel, or use the keyboard.
 
 **Encoders.** Drag an encoder up or down, or scroll over it, to turn it. Click it to push it; hold it for half a second or more for a long press. Hold a step button and turn an encoder to set a parameter lock.
 
-| Key | Panel control |
+**Keyboard.** Keys push the panel's buttons and encoders; turning stays with the mouse. You can hold several keys at once, for example SHIFT and a step, or a step and an encoder push. Keys are matched by their position, so the layout below is the same on AZERTY, QWERTZ and other layouts (the table names the US keys).
+
+| Keys | Panel control |
 | --- | --- |
+| `1`–`8` | step buttons 1–8 (top row) |
+| `Q` `W` `E` `R` `T` `Y` `U` `I` | step buttons 9–16 (bottom row) |
+| `A` `S` `D` `F` | push encoders 1–4 (hold for a long press) |
+| `Z` `X` `C` `V` | `x` `y` `a` `b` |
+| left `Shift` | SHIFT |
+| left `Alt` / `Option` | HYPER (fine adjustment) |
 | `Space` | PLAY |
-| `R` | REC (off → live → step); with HYPER held, sample the audio input |
-| Arrow keys | D-pad: `←`/`→` switch track, `↑`/`↓` switch parameter page |
+| `G` | REC (off → live → step); with HYPER held, sample the audio input |
 | `F1` or `[` | FUNC 1: project / SD-card menu (with SHIFT: CTAG plugin browser) |
 | `F2` or `]` | FUNC 2: global sound |
-| `X` | `x`: cycle Sound / Mix / Params (with SHIFT: presets) |
-| `Y` | `y`: pattern select (with SHIFT: track kits) |
-| `A` or `Return` | `a` |
-| `B` | `b` |
-| `1`–`8` | step buttons 1–8 |
-| `S` `D` `F` `G` `H` `J` `K` `L` | step buttons 9–16 |
-| `F3`–`F6` | push encoders 1–4 |
+| Arrow keys | D-pad: `←`/`→` switch track, `↑`/`↓` switch parameter page |
 | `Esc` | back out of the current menu |
-| `Shift` | SHIFT |
-| `Option` (macOS) / `Alt` | HYPER (fine adjustment) |
+| `F12` | show and change the keys |
+
+Press `F12` to see every control's keys on the panel. To change one, click the control (click the screen for Back) and press the new key; press more keys to add them. `Backspace` removes a control's keys, and `Backspace` twice with nothing selected restores the defaults. `Esc` or `F12` closes the overlay. Changes apply to every project and are saved in `keymap.json` next to the `user` folder (on Linux, `~/.zs-16/keymap.json`). On Mac laptops the function keys may need `fn`.
 
 **Loading files.** Use FUNC 1 or drop a file onto the panel. On macOS, right-clicking the panel also opens a menu for browsing presets, kits and samples, saving presets and kits, and loading a WAV. Accepted files: `.tbd` sample ROMs, `.wav` samples, kit, preset and project `.json` files, `*.tbd-fw.json` manifests (see [`examples/`](examples/)), `.uf2` and `.bin` firmware images (their metadata is read and shown), and native DSP modules (`.dylib` / `.so`).
 
@@ -141,6 +143,17 @@ With the **DAW Transport Sync** parameter on (the default), the plugin follows t
 Turn the parameter off to run the sequencer from the panel's PLAY button and tempo instead. The standalone app always runs on its own clock.
 
 The sequencer's notes also go to the plugin's MIDI output, so you can record them or drive other instruments. By default only tracks that play external MIDI machines are sent; turn on **MIDI Out All Tracks** to send every track. Each track uses its own MIDI channel.
+
+### MIDI control
+
+MIDI from the DAW or a controller moves the panel as well as the sound, so the screen always shows what you hear.
+
+- **TBD-16 controller numbers.** Each track listens on its own channel to the CC numbers the hardware uses. Machine parameters with 12-bit resolution also take a 14-bit NRPN on that channel.
+- **Every panel parameter by NRPN.** On the control channel (16 by default; set it with the **MIDI Control Channel** parameter), NRPNs reach every track's level, pan, sends, mute, solo and machine parameters, the delay, reverb, master and compressor, and the tempo and swing.
+- **Sequencer controls** on the control channel: CCs for play/stop, record mode, track select and per-track mute and solo, and Program Change to switch patterns.
+- **MIDI learn.** On the Sound screen, hold SHIFT and push an encoder, then move a knob on your controller (or turn the encoder to pick a CC number). The assignment is saved with the project.
+
+[`docs/midi-implementation.md`](docs/midi-implementation.md) lists every message and parameter number.
 
 ## Building from source
 
@@ -202,6 +215,7 @@ cargo run --release --bin tbd16-standalone -- --screenshot menu.png --screen pro
 | [`crates/tbd16-plugin`](crates/tbd16-plugin) | The [nih-plug](https://github.com/robbert-vdh/nih-plug) plugin and standalone app. On macOS the editor is a native `NSView`, and AUv2 comes from [clap-wrapper](https://github.com/free-audio/clap-wrapper). On Windows and Linux the editor is egui. |
 | [`xtask`](xtask) | `bundle-all`: builds the release bundles, assembles the AU and copies in the factory assets. |
 | [`vendor/ctag-tbd`](https://github.com/dadamachines/ctag-tbd) | The upstream firmware as a submodule, pinned to `dada-tbd-master`. |
+| [`vendor/egui-baseview`](vendor/egui-baseview) | egui-baseview with a small patch that passes physical key codes to the Windows and Linux editor (see its `ZS16-PATCH.md`). |
 
 ## Known issues
 

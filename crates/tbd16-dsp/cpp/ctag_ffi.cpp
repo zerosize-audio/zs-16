@@ -166,6 +166,9 @@ void silence(float *buf) {
 
 } // namespace
 
+// Status byte of the private 14-bit controller message (see ctag_engine_process_block32).
+constexpr uint8_t kCc14Status = 0xF4;
+
 struct PendingParam {
     std::string id;
     const std::string *key; // kKeyCurrent / kKeyCv / kKeyTrig
@@ -764,12 +767,29 @@ void ctag_engine_process_block32(
         pd.sequencer_tempo = tempo_bpm_x100 > 0 ? tempo_bpm_x100 : 12000;
         pd.sequencer_quantum = quantum > 0 ? quantum : 4;
 
+        pd.midi_bytes_length = 0;
         if (midi_bytes && midi_len > 0) {
-            uint32_t n = std::min<uint32_t>(midi_len, static_cast<uint32_t>(sizeof(pd.midi_bytes)));
-            std::memcpy(pd.midi_bytes, midi_bytes, n);
-            pd.midi_bytes_length = n;
-        } else {
-            pd.midi_bytes_length = 0;
+            // Copy whole messages. A private `F4 ch ctrl hi lo` message (0xF4 is undefined in
+            // MIDI) carries a 14-bit controller value from Rust; it goes straight to the rack's
+            // NRPM handler, which the engine's byte parser cannot reach.
+            const uint32_t cap = static_cast<uint32_t>(sizeof(pd.midi_bytes));
+            uint32_t pos = 0;
+            while (pos < midi_len) {
+                uint32_t len = 1;
+                while (pos + len < midi_len && midi_bytes[pos + len] < 0x80) len++;
+                const uint8_t *seg = midi_bytes + pos;
+                if (seg[0] == kCc14Status) {
+                    if (len == 5 && h->sp_is_groovebox) {
+                        auto *rack = static_cast<ctagSoundProcessorGrooveBoxRack *>(h->sp);
+                        rack->handleMidiControlChangeNRPM(seg[1] & 0x0F, seg[2],
+                            static_cast<uint16_t>((seg[3] << 7) | seg[4]));
+                    }
+                } else if (pd.midi_bytes_length + len <= cap) {
+                    std::memcpy(pd.midi_bytes + pd.midi_bytes_length, seg, len);
+                    pd.midi_bytes_length += len;
+                }
+                pos += len;
+            }
         }
 
         h->sp->Process(pd);

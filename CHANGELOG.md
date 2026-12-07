@@ -6,6 +6,38 @@ All notable changes to ZS-16 are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Keyboard map for the panel's buttons and encoder pushes, matched by key
+  position so it works on any keyboard layout. Several keys can be held at
+  once, encoder keys give a click or a long press, and key repeat is ignored.
+- `F12` key overlay: shows each control's keys on the panel and lets you
+  rebind them. The keymap is saved in `keymap.json` in the user data folder.
+- MIDI control of every panel parameter: track mix, mute, solo and machine
+  parameters, delay, reverb, master, compressor, tempo and swing, as NRPNs on
+  a control channel (16 by default, set by the new **MIDI Control Channel**
+  parameter).
+- Sequencer control over MIDI: play/stop, record mode, track select, mute and
+  solo CCs, and Program Change for pattern select.
+- MIDI learn by moving a controller while the CC map overlay is open.
+- `docs/midi-implementation.md`, generated from the code.
+
+### Changed
+
+- Default keys: steps 9–16 moved to `Q`–`I`, encoder pushes to `A`–`F`,
+  `x y a b` to `Z X C V`, and REC to `G`.
+- Incoming controllers now update the panel as well as the sound, so the
+  screen no longer goes out of step with MIDI.
+- 12-bit machine parameters reach the engine at full resolution from the
+  panel, presets and MIDI, instead of being rounded to 7 bits.
+
+### Fixed
+
+- Program Change no longer reaches the engine, whose parser misread it and
+  could drop the messages that followed.
+- CTAG plugin parameters inside groups now show up on the plugin control
+  screen.
+
 ## [0.1.0]
 
 First public preview.

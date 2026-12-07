@@ -3,6 +3,10 @@ use tbd16_dsp::{available_plugin_ids, CtagEngine, CtagParamSpec};
 
 use crate::firmware::{FirmwareInfo, FirmwareKind};
 use crate::io_jobs::{IoRequest, RecordedInput};
+use crate::midi_map::{
+    scale14, scale7, CcInput, GlobalParam, MixParam, NrpnParser, SeqCc, SeqParam, Target,
+    DEFAULT_CONTROL_CHANNEL,
+};
 use crate::oled::{OledFramebuffer, OledParamColumn};
 use crate::sdcard_library::{SdCardLibrary, SoundPresetEntry};
 use crate::sequencer::{
@@ -325,6 +329,7 @@ impl HostSync {
         rt: &mut Tbd16Runtime,
         transport: Option<HostTransport>,
     ) -> (Option<f32>, Option<f64>) {
+        rt.following_host = transport.is_some();
         let Some(t) = transport else {
             // Re-arm edge detection so turning sync back on mid-playback starts the sequencer.
             self.last_playing = false;
@@ -344,6 +349,13 @@ impl HostSync {
         let bpm = t.tempo_bpm.map(|b| b as f32);
         let pos = if t.playing { t.pos_beats } else { None };
         (bpm, pos)
+    }
+}
+
+/// Appends `ev` unless the scratch buffer is full (it never reallocates on the audio thread).
+fn push_scratch(v: &mut Vec<TimedMidi>, ev: TimedMidi) {
+    if v.len() < v.capacity() {
+        v.push(ev);
     }
 }
 
@@ -425,6 +437,11 @@ pub struct Tbd16Runtime {
     /// produced outside processing, e.g. by [`Tbd16Runtime::stop_all_notes`], use offset 0).
     /// The core only appends; the plugin drains it after each `process_audio_synced`.
     pub daw_midi_out: Vec<TimedMidi>,
+    /// MIDI channel index (0-based) of the extended map and sequencer controls.
+    pub midi_control_channel: u8,
+    /// True while the host transport drives the sequencer (set by [`HostSync::update`]).
+    pub following_host: bool,
+    nrpn: NrpnParser,
 }
 
 /// Capacity of the internal per-block MIDI scratch buffer.
@@ -516,6 +533,9 @@ impl Tbd16Runtime {
             state_rev: 1,
             midi_scratch: Vec::with_capacity(MIDI_SCRATCH_CAPACITY),
             daw_midi_out: Vec::with_capacity(DAW_MIDI_OUT_CAPACITY),
+            midi_control_channel: DEFAULT_CONTROL_CHANNEL,
+            following_host: false,
+            nrpn: NrpnParser::default(),
         };
         // The engine prints the details to stderr; the OLED has room for one short line.
         if !rt.engine.startup_warnings().is_empty() {
@@ -879,16 +899,33 @@ impl Tbd16Runtime {
     /// Handles one incoming host MIDI event: forwards it to the engine at its offset, updates
     /// held arp notes / live recording, and translates mapped CCs to machine parameter CCs.
     fn handle_incoming_midi(&mut self, ev: TimedMidi) {
-        let push = |v: &mut Vec<TimedMidi>, e: TimedMidi| {
-            if v.len() < v.capacity() {
-                v.push(e);
-            }
-        };
         if ev.msg_len() == 0 {
             return;
         }
-        push(&mut self.midi_scratch, ev);
         let kind = ev.bytes[0] & 0xF0;
+        let ch = ev.bytes[0] & 0x0F;
+        match kind {
+            0xB0 => {
+                self.handle_incoming_cc(ev, ch, ev.bytes[1] & 0x7F, ev.bytes[2] & 0x7F);
+                return;
+            }
+            0xC0 => {
+                // The engine mis-parses Program Change, so it never gets it.
+                if ch == self.midi_control_channel {
+                    let pat = ev.bytes[1] as usize;
+                    if pat < NUM_PATTERNS {
+                        for tr in &mut self.sequencer.tracks {
+                            tr.active_pattern = pat;
+                            tr.early_fired_step = None;
+                        }
+                        self.state_rev = self.state_rev.wrapping_add(1);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        push_scratch(&mut self.midi_scratch, ev);
         if kind == 0x90 || kind == 0x80 {
             let note = ev.bytes[1] & 0x7F;
             let vel = ev.bytes[2] & 0x7F;
@@ -923,37 +960,256 @@ impl Tbd16Runtime {
                     }
                 }
             }
-        } else if kind == 0xB0 {
-            let cc_in = ev.bytes[1] & 0x7F;
-            let val7 = ev.bytes[2].min(127);
-            for tr in &mut self.sequencer.tracks {
-                if tr.midi_cc_map.is_empty() {
-                    continue;
-                }
-                let Some(mdef) = self.defs.machine_by_id(tr.active_machine_id()) else {
-                    continue;
+        }
+    }
+
+    /// One controller message: NRPN assembly, then the extended, learned and hardware maps.
+    /// A controller no map claims goes to the engine unchanged.
+    fn handle_incoming_cc(&mut self, ev: TimedMidi, ch: u8, cc: u8, value: u8) {
+        let control = ch == self.midi_control_channel;
+        match self.nrpn.feed(ch, cc, value) {
+            CcInput::Consumed => {}
+            CcInput::Nrpn { number, value, .. } => {
+                let target = if control {
+                    Target::from_nrpn(number)
+                } else if number < 128 {
+                    // Hardware 14-bit form: NRPN 0/cc on the track's channel.
+                    self.hardware_target(ch, number as u8)
+                } else {
+                    None
                 };
-                let ch = tr.midi_channel & 0x0F;
-                let base_cc = tr.base_cc;
-                for (&pidx, &mapped_cc) in &tr.midi_cc_map {
-                    if mapped_cc != cc_in {
-                        continue;
-                    }
-                    if let Some(pdef) = mdef.parameters.get(pidx) {
-                        let max_v = pdef.max_value();
-                        let scaled = ((val7 as i32) * max_v) / 127;
-                        if tr.param_values.len() <= pidx {
-                            tr.param_values.resize(pidx + 1, pdef.def);
-                        }
-                        tr.param_values[pidx] = scaled;
-                        let dst_cc = param_cc(base_cc, pdef.ctrl);
-                        push(
-                            &mut self.midi_scratch,
-                            TimedMidi::new(ev.offset, [0xB0 | ch, dst_cc, val7]),
-                        );
+                if let Some(t) = target {
+                    if let Some((lo, hi)) = self.target_range(t) {
+                        self.apply_midi_target(t, scale14(value, lo, hi));
                     }
                 }
             }
+            CcInput::Plain { cc, value, .. } => {
+                let mut handled = false;
+                // MIDI learn: with the CC map overlay open, the controller that moves is assigned.
+                if let Overlay::MidiCcMap { param_idx, .. } = self.overlay {
+                    if !(control && SeqCc::from_cc(cc).is_some()) {
+                        let tr = &mut self.sequencer.tracks[self.active_track];
+                        if tr.midi_cc_map.get(&param_idx) != Some(&cc) {
+                            tr.midi_cc_map.insert(param_idx, cc);
+                            self.state_rev = self.state_rev.wrapping_add(1);
+                        }
+                    }
+                }
+                if control {
+                    if let Some(seq) = SeqCc::from_cc(cc) {
+                        self.apply_seq_cc(seq, value);
+                        handled = true;
+                    }
+                }
+                handled |= self.apply_learned_cc(cc, value);
+                if !control && !handled {
+                    if let Some(t) = self.hardware_target(ch, cc) {
+                        if let Some((lo, hi)) = self.target_range(t) {
+                            self.apply_midi_target(t, scale7(value, lo, hi));
+                            handled = true;
+                        }
+                    }
+                }
+                if !handled && !control {
+                    push_scratch(&mut self.midi_scratch, ev);
+                }
+            }
+        }
+    }
+
+    /// Learned CCs (any channel), per track. Returns whether any mapping matched.
+    fn apply_learned_cc(&mut self, cc: u8, value: u8) -> bool {
+        let mut hits = [(0u8, 0u8); 8];
+        let mut n = 0;
+        for (ti, tr) in self.sequencer.tracks.iter().enumerate() {
+            for (&pidx, &mapped) in &tr.midi_cc_map {
+                if mapped == cc && n < hits.len() {
+                    hits[n] = (ti as u8, pidx.min(255) as u8);
+                    n += 1;
+                }
+            }
+        }
+        for &(track, param) in &hits[..n] {
+            let t = Target::Machine { track, param };
+            if let Some((lo, hi)) = self.target_range(t) {
+                self.apply_midi_target(t, scale7(value, lo, hi));
+            }
+        }
+        n > 0
+    }
+
+    /// The hardware-map target of controller `cc` on channel `ch`: a machine parameter of a
+    /// track on that channel, or a global parameter of the FX tracks.
+    fn hardware_target(&self, ch: u8, cc: u8) -> Option<Target> {
+        for (ti, tr) in self.sequencer.tracks.iter().enumerate() {
+            if tr.midi_channel & 0x0F != ch || cc < tr.base_cc {
+                continue;
+            }
+            let Some(mdef) = self.defs.machine_by_id(tr.active_machine_id()) else {
+                continue;
+            };
+            if let Some(pidx) = mdef
+                .parameters
+                .iter()
+                .position(|p| param_cc(tr.base_cc, p.ctrl) == cc)
+            {
+                return Some(Target::Machine {
+                    track: ti as u8,
+                    param: pidx as u8,
+                });
+            }
+        }
+        for td in self.defs.tracks.iter().filter(|t| t.track_type == "fx") {
+            if td.midichannel & 0x0F != ch || cc < td.basecc {
+                continue;
+            }
+            for mid in &td.machines {
+                let Some(mdef) = self.defs.machine_by_id(mid) else {
+                    continue;
+                };
+                for p in &mdef.parameters {
+                    if param_cc(td.basecc, p.ctrl) == cc {
+                        return GlobalParam::from_hardware_fx(mid, &p.id).map(Target::Global);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The value range of `target`, or `None` if it names nothing (e.g. a machine parameter
+    /// the track's current machine does not have).
+    pub fn target_range(&self, target: Target) -> Option<(i32, i32)> {
+        match target {
+            Target::Machine { track, param } => {
+                let tr = self.sequencer.tracks.get(track as usize)?;
+                let mdef = self.defs.machine_by_id(tr.active_machine_id())?;
+                let pdef = mdef.parameters.get(param as usize)?;
+                Some((0, pdef.max_value()))
+            }
+            Target::Mix { track, param } => ((track as usize) < NUM_TRACKS).then(|| param.range()),
+            Target::Global(g) => Some(g.range()),
+            Target::Seq(p) => Some(p.range()),
+        }
+    }
+
+    /// Sets `target` to `value` (clamped to its range): the panel state first, then the engine.
+    pub fn apply_midi_target(&mut self, target: Target, value: i32) {
+        let Some((lo, hi)) = self.target_range(target) else {
+            return;
+        };
+        let v = value.clamp(lo, hi);
+        match target {
+            Target::Machine { track, param } => {
+                let (ti, pidx) = (track as usize, param as usize);
+                let tr = &mut self.sequencer.tracks[ti];
+                if tr.param_values.len() <= pidx {
+                    // Grows to at most the machine's parameter count, once.
+                    tr.param_values.resize(pidx + 1, 0);
+                }
+                tr.param_values[pidx] = v;
+                self.send_machine_param(ti, pidx);
+            }
+            Target::Mix { track, param } => {
+                let ti = track as usize;
+                let tr = &mut self.sequencer.tracks[ti];
+                match param {
+                    MixParam::Level => tr.level = v,
+                    MixParam::Pan => tr.pan = v,
+                    MixParam::Send1 => tr.send_fx1 = v,
+                    MixParam::Send2 => tr.send_fx2 = v,
+                    MixParam::Mute => tr.muted = v != 0,
+                    MixParam::Solo => tr.soloed = v != 0,
+                }
+                match param.engine_id(ti) {
+                    Some(id) => {
+                        let _ = self.engine.set_param(id, v);
+                    }
+                    None => self.sync_track_mutes_to_engine(),
+                }
+            }
+            Target::Global(g) => {
+                let v = g.set(&mut self.global_fx, v);
+                let _ = self.engine.set_param(g.engine_id(), v);
+            }
+            Target::Seq(SeqParam::Tempo) => {
+                if !self.following_host {
+                    self.sequencer.bpm = v as f32;
+                }
+            }
+            Target::Seq(SeqParam::Swing) => self.sequencer.shuffle = v as f32,
+        }
+        self.state_rev = self.state_rev.wrapping_add(1);
+    }
+
+    fn apply_seq_cc(&mut self, seq: SeqCc, value: u8) {
+        let on = value >= 64;
+        match seq {
+            SeqCc::Mute(t) => self.apply_midi_target(
+                Target::Mix {
+                    track: t,
+                    param: MixParam::Mute,
+                },
+                on as i32,
+            ),
+            SeqCc::Solo(t) => self.apply_midi_target(
+                Target::Mix {
+                    track: t,
+                    param: MixParam::Solo,
+                },
+                on as i32,
+            ),
+            SeqCc::Transport => {
+                if self.following_host || on == self.sequencer.playing {
+                    return;
+                }
+                self.sequencer.playing = on;
+                if on {
+                    self.sequencer.reset_playhead();
+                } else {
+                    self.stop_all_notes();
+                }
+                self.state_rev = self.state_rev.wrapping_add(1);
+            }
+            SeqCc::Record => {
+                self.record_mode = match value {
+                    0..=42 => RecordMode::Off,
+                    43..=84 => RecordMode::Live,
+                    _ => RecordMode::Step,
+                };
+                self.state_rev = self.state_rev.wrapping_add(1);
+            }
+            SeqCc::SelectTrack => {
+                if (value as usize) < NUM_TRACKS {
+                    self.active_track = value as usize;
+                    self.state_rev = self.state_rev.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    /// Sends machine parameter `pidx` of track `ti` to the engine at its full resolution:
+    /// 14-bit for 12-bit ("nrpm") parameters, a plain CC otherwise.
+    fn send_machine_param(&mut self, ti: usize, pidx: usize) {
+        let tr = &self.sequencer.tracks[ti];
+        let Some(pdef) = self
+            .defs
+            .machine_by_id(tr.active_machine_id())
+            .and_then(|m| m.parameters.get(pidx))
+        else {
+            return;
+        };
+        let val = tr.param_values.get(pidx).copied().unwrap_or(pdef.def);
+        let ch = tr.midi_channel & 0x0F;
+        let cc = param_cc(tr.base_cc, pdef.ctrl);
+        if pdef.param_type == "nrpm" {
+            // 0..=4095 onto 0..=16383: the rack scales back by 4096/16384, exactly.
+            self.engine
+                .queue_cc14(ch, cc, (val.clamp(0, 4095) as u16) << 2);
+        } else {
+            self.engine
+                .queue_midi(&[0xB0 | ch, cc, pdef.to_midi_cc7(val)]);
         }
     }
 
@@ -1310,8 +1566,6 @@ impl Tbd16Runtime {
             tr.machine_idx = pos;
         }
         tr.param_values = preset.param_values.clone();
-        let ch = tr.midi_channel & 0x0F;
-        let base_cc = tr.base_cc;
         let vm = if preset.volmult > 0.0 {
             preset.volmult
         } else {
@@ -1338,14 +1592,13 @@ impl Tbd16Runtime {
                 tr.param_values[11] = 64;
             }
         }
-        if let Some(mdef) = self.defs.machine_by_id(&preset.machine_id) {
-            for (pidx, pdef) in mdef.parameters.iter().enumerate() {
-                if let Some(&val) = tr.param_values.get(pidx) {
-                    let cc = param_cc(base_cc, pdef.ctrl);
-                    let cc_val = pdef.to_midi_cc7(val);
-                    self.engine.queue_midi(&[0xB0 | ch, cc, cc_val]);
-                }
-            }
+        let n_values = tr.param_values.len();
+        let n_params = self
+            .defs
+            .machine_by_id(&preset.machine_id)
+            .map_or(0, |m| m.parameters.len());
+        for pidx in 0..n_params.min(n_values) {
+            self.send_machine_param(track_idx, pidx);
         }
         if preset.machine_id == "ro" {
             let ch_prefix = format!("ch{}_smp", track_idx + 1);
@@ -2111,10 +2364,7 @@ impl Tbd16Runtime {
                                     pat.steps[cur].plocks.insert(pidx, next);
                                 }
                             }
-                            let cc = param_cc(tr.base_cc, pdef.ctrl);
-                            let cc_val = pdef.to_midi_cc7(next);
-                            let ch = tr.midi_channel & 0x0F;
-                            self.engine.queue_midi(&[0xB0 | ch, cc, cc_val]);
+                            self.send_machine_param(self.active_track, pidx);
                         }
                     }
                 }
@@ -4700,7 +4950,7 @@ impl Tbd16Runtime {
                     .draw_text_centered(64, 16, 18, &format!("MIDI CC: {pname}"), true);
                 self.oled.draw_text_centered(64, 29, 18, &cc_str, true);
                 self.oled
-                    .draw_text_centered(64, 42, 18, "TURN:SET  CLK:OK", true);
+                    .draw_text_centered(64, 42, 18, "MOVE/TURN CLK:OK", true);
             }
             _ => {}
         }
@@ -5089,5 +5339,171 @@ mod host_sync_tests {
         let ons = note_ons(&run(&mut rt, &mut sync, blocks, 0, |_| None));
         assert!((rt.sequencer.bpm - 97.0).abs() < 0.01);
         assert_near(&ons, &[0.0, 4.0 * spb]);
+    }
+}
+
+#[cfg(test)]
+mod midi_input_tests {
+    use super::*;
+    use crate::midi_map::{GROUP_MASTER, GROUP_REVERB, GROUP_SEQUENCER};
+
+    fn rt() -> Tbd16Runtime {
+        crate::test_util::init_test_env();
+        Tbd16Runtime::new().expect("runtime init")
+    }
+
+    /// Feeds `msgs` (3-byte messages) through one audio block.
+    fn feed(rt: &mut Tbd16Runtime, msgs: &[[u8; 3]]) {
+        let midi: Vec<TimedMidi> = msgs.iter().map(|&b| TimedMidi::new(0, b)).collect();
+        let mut l = vec![0.0f32; 64];
+        let mut r = vec![0.0f32; 64];
+        rt.process_audio(&mut l, &mut r, 48_000.0, &midi, None, false);
+    }
+
+    /// NRPN `msb/lsb` = 14-bit `value` on channel index `ch`.
+    fn nrpn(ch: u8, msb: u8, lsb: u8, value: u16) -> [[u8; 3]; 4] {
+        let s = 0xB0 | ch;
+        [
+            [s, 99, msb],
+            [s, 98, lsb],
+            [s, 6, (value >> 7) as u8],
+            [s, 38, (value & 0x7F) as u8],
+        ]
+    }
+
+    #[test]
+    fn hardware_cc_moves_the_panel_value() {
+        let mut rt = rt();
+        let tr = &rt.sequencer.tracks[0];
+        let mdef = rt
+            .defs
+            .machine_by_id(tr.active_machine_id())
+            .unwrap()
+            .clone();
+        let (pidx, pdef) = mdef
+            .parameters
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.param_type == "cc")
+            .expect("a 7-bit parameter");
+        let cc = param_cc(tr.base_cc, pdef.ctrl);
+        let ch = tr.midi_channel & 0x0F;
+        feed(&mut rt, &[[0xB0 | ch, cc, 99]]);
+        assert_eq!(rt.sequencer.tracks[0].param_values[pidx], 99);
+    }
+
+    #[test]
+    fn hardware_nrpn_sets_12_bit_parameters_exactly() {
+        let mut rt = rt();
+        let tr = &rt.sequencer.tracks[0];
+        let mdef = rt
+            .defs
+            .machine_by_id(tr.active_machine_id())
+            .unwrap()
+            .clone();
+        let (pidx, pdef) = mdef
+            .parameters
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.param_type == "nrpm")
+            .expect("a 12-bit parameter");
+        let cc = param_cc(tr.base_cc, pdef.ctrl);
+        let ch = tr.midi_channel & 0x0F;
+        feed(&mut rt, &nrpn(ch, 0, cc, 16383));
+        assert_eq!(rt.sequencer.tracks[0].param_values[pidx], 4095);
+        feed(&mut rt, &nrpn(ch, 0, cc, 4 * 1234));
+        assert_eq!(rt.sequencer.tracks[0].param_values[pidx], 1234);
+    }
+
+    #[test]
+    fn extended_map_reaches_mix_global_and_sequencer() {
+        let mut rt = rt();
+        let c = DEFAULT_CONTROL_CHANNEL;
+        feed(&mut rt, &nrpn(c, 4, 0, 16383)); // track 4 level
+        assert_eq!(rt.sequencer.tracks[3].level, 4095);
+        feed(&mut rt, &nrpn(c, 4, 1, 0)); // track 4 pan
+        assert_eq!(rt.sequencer.tracks[3].pan, -4095);
+        feed(&mut rt, &nrpn(c, 4, 4, 16383)); // track 4 mute
+        assert!(rt.sequencer.tracks[3].muted);
+        feed(&mut rt, &nrpn(c, GROUP_REVERB, 0, 0)); // reverb level
+        assert_eq!(rt.global_fx.reverb_level, 0);
+        feed(&mut rt, &nrpn(c, GROUP_MASTER, 2, 16383)); // master mute
+        assert!(rt.global_fx.master_muted);
+        feed(&mut rt, &nrpn(c, GROUP_SEQUENCER, 0, 16383)); // tempo
+        assert_eq!(rt.sequencer.bpm, 300.0);
+        feed(&mut rt, &nrpn(c, 1, 16, 16383)); // track 1, machine parameter 1
+        let max = rt
+            .target_range(Target::Machine { track: 0, param: 0 })
+            .unwrap()
+            .1;
+        assert_eq!(rt.sequencer.tracks[0].param_values[0], max);
+    }
+
+    #[test]
+    fn fx_track_ccs_set_global_parameters() {
+        let mut rt = rt();
+        // Reverb level: FX2 track, channel 13, base CC 20, controller 10.
+        feed(&mut rt, &[[0xBC, 30, 127]]);
+        assert_eq!(rt.global_fx.reverb_level, 4095);
+        feed(&mut rt, &[[0xBC, 30, 0]]);
+        assert_eq!(rt.global_fx.reverb_level, 0);
+    }
+
+    #[test]
+    fn sequencer_controls_on_the_control_channel() {
+        let mut rt = rt();
+        let s = 0xB0 | DEFAULT_CONTROL_CHANNEL;
+        feed(&mut rt, &[[s, 102, 127]]);
+        assert!(rt.sequencer.playing);
+        feed(&mut rt, &[[s, 102, 0]]);
+        assert!(!rt.sequencer.playing);
+        feed(&mut rt, &[[s, 22, 127], [s, 104, 5], [s, 103, 60]]);
+        assert!(rt.sequencer.tracks[2].muted);
+        assert_eq!(rt.active_track, 5);
+        assert_eq!(rt.record_mode, RecordMode::Live);
+        feed(&mut rt, &[[0xC0 | DEFAULT_CONTROL_CHANNEL, 3, 0]]);
+        assert!(rt.sequencer.tracks.iter().all(|t| t.active_pattern == 3));
+        // Program Change elsewhere does nothing.
+        feed(&mut rt, &[[0xC0, 1, 0]]);
+        assert!(rt.sequencer.tracks.iter().all(|t| t.active_pattern == 3));
+    }
+
+    #[test]
+    fn transport_cc_is_ignored_while_following_the_host() {
+        let mut rt = rt();
+        rt.following_host = true;
+        feed(&mut rt, &[[0xB0 | DEFAULT_CONTROL_CHANNEL, 102, 127]]);
+        assert!(!rt.sequencer.playing);
+    }
+
+    #[test]
+    fn learned_cc_still_works() {
+        let mut rt = rt();
+        rt.sequencer.tracks[0].midi_cc_map.insert(0, 74);
+        feed(&mut rt, &[[0xB5, 74, 127]]);
+        let max = rt
+            .target_range(Target::Machine { track: 0, param: 0 })
+            .unwrap()
+            .1;
+        assert_eq!(rt.sequencer.tracks[0].param_values[0], max);
+    }
+
+    #[test]
+    fn moving_a_controller_while_the_cc_overlay_is_open_learns_it() {
+        let mut rt = rt();
+        rt.press_button(ButtonId::Shift);
+        rt.click_encoder(EncoderId::Knob1);
+        rt.release_button(ButtonId::Shift);
+        assert!(matches!(
+            rt.overlay,
+            Overlay::MidiCcMap { param_idx: 0, .. }
+        ));
+        feed(&mut rt, &[[0xB3, 71, 127]]);
+        assert_eq!(rt.sequencer.tracks[0].midi_cc_map.get(&0), Some(&71));
+        let max = rt
+            .target_range(Target::Machine { track: 0, param: 0 })
+            .unwrap()
+            .1;
+        assert_eq!(rt.sequencer.tracks[0].param_values[0], max);
     }
 }
