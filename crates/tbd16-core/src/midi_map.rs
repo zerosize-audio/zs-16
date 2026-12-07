@@ -979,7 +979,10 @@ mod tests {
         if std::env::var_os("UPDATE_MIDI_CHART").is_some() {
             std::fs::write(&path, &chart).expect("write chart");
         }
-        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+        // Windows checkouts may convert line endings.
+        let on_disk = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
         assert!(
             on_disk == chart,
             "docs/midi-implementation.md is out of date: run \
