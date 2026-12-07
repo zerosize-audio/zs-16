@@ -1,21 +1,26 @@
 # Releasing ZS-16
 
-Releases are built by the [CI workflow](.github/workflows/ci.yml). Pushing a
-tag `vX.Y.Z` builds every platform, then creates a **draft pre-release** on
-GitHub with one archive per platform and a `SHA256SUMS.txt`. Nothing is
-published until someone presses "Publish release".
+Releases are made by the [CI workflow](.github/workflows/ci.yml). When a push to
+`main` carries a `Cargo.toml` version that has no `v<version>` tag yet, and all
+three platforms build and pass their tests, CI publishes a GitHub pre-release
+`v<version>` on that commit: one archive per platform, the source archive and a
+`SHA256SUMS.txt`, with the version's `CHANGELOG.md` section as the notes. It
+creates the tag itself. A push to `main` that does not change the version
+releases nothing.
+
+Pushing a `v<version>` tag by hand still works and does the same; the tag must
+match `Cargo.toml`.
 
 ## Checklist
 
-1. **Version.** Set `version` under `[workspace.package]` in `Cargo.toml`, then
-   run `cargo check` so `Cargo.lock` follows. The tag must match it: CI refuses
-   to draft a release for `v0.2.0` if the crates say `0.1.0`.
-2. **Changelog.** Move the entries under `[Unreleased]` in `CHANGELOG.md` into
-   a new `## [X.Y.Z]` section and update the links at the bottom. CI uses this
-   section as the release notes.
-3. **Green CI on `main`.** All three platforms must pass.
-4. **Host test.** Load the VST3 and CLAP (and the AU on macOS) from the CI
-   artifacts in at least one DAW per platform you can reach, and check:
+1. **Changelog.** Move the entries under `[Unreleased]` in `CHANGELOG.md` into a
+   new `## [X.Y.Z] - YYYY-MM-DD` section and update the links at the bottom.
+   CI refuses to release a version without a section.
+2. **Version.** Set `version` under `[workspace.package]` in `Cargo.toml`, then
+   run `cargo check` so `Cargo.lock` follows.
+3. **Host test** (before the version bump reaches `main`). Load the VST3 and
+   CLAP (and the AU on macOS) from a branch's CI artifacts in at least one DAW
+   per platform you can reach, and check:
    - host sync: play and stop, a tempo change, starting mid-bar, a loop
      region, and a count-in (step 1 must land on the downbeat);
    - MIDI out recorded into a clip with "MIDI Out All Tracks" on: no hanging
@@ -24,21 +29,13 @@ published until someone presses "Publish release".
    - loading a WAV and a `.tbd` sample ROM;
    - closing the editor while a file dialog is open;
    - two instances side by side.
-5. **Licence check.** The archives must not contain `sdcard_image/www`. The
-   build fails if they do, but look once anyway.
-6. **Tag and push.**
-
-   ```bash
-   git tag -a v0.1.0 -m "ZS-16 0.1.0"
-   ```
-
-   ```bash
-   git push origin v0.1.0
-   ```
-
-7. **Publish.** When the workflow finishes, open the draft on the
-   [releases page](https://github.com/zerosize-audio/zs-16/releases), read the
-   notes, and publish it. Untick "pre-release" once the project leaves preview.
+4. **Push to `main`.** Commit the version and changelog together and push. If
+   CI fails, the release is not made; fix and push again, and the next green
+   run releases.
+5. **Check.** The archives must not contain `sdcard_image/www` (the build
+   fails if they do, but look once anyway). Untick "pre-release" on the
+   [releases page](https://github.com/zerosize-audio/zs-16/releases) once the
+   project leaves preview.
 
 ## Archive layout
 
