@@ -6,6 +6,8 @@ All notable changes to ZS-16 are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
 ### Added
 
 - Keyboard map for the panel's buttons and encoder pushes, matched by key
@@ -61,5 +63,6 @@ First public preview.
   that follows loops, seeks and count-ins. MIDI in, sequencer MIDI out with a
   note-off for every note, and state saved with the DAW project.
 
-[Unreleased]: https://github.com/zerosize-audio/zs-16/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/zerosize-audio/zs-16/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/zerosize-audio/zs-16/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/zerosize-audio/zs-16/releases/tag/v0.1.0
