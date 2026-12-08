@@ -294,3 +294,27 @@ fn step_leds_show_tracks_in_track_select_and_pattern_select() {
     }
     assert_eq!(rt.leds.step_rgb[6], [96, 118, 102]);
 }
+
+#[test]
+fn header_screen_names_do_not_run_into_the_play_mode() {
+    let mut rt = rt();
+    for (screen, label) in [
+        (Screen::Sound, "SOUND"),
+        (Screen::TrackMixer, "TR MIX"),
+        (Screen::TrackParams, "TRACK"),
+    ] {
+        on_screen(&mut rt, screen);
+        assert!(shows(&rt, label, false), "{screen:?}: no '{label}'");
+        // The play mode is drawn at x = 40: the name must end at least one pixel before it
+        assert!(
+            label.len() * CHAR_ADVANCE <= 40,
+            "{screen:?}: '{label}' is too long"
+        );
+        let mode = rt.sequencer.tracks[rt.active_track].mode.label();
+        let short: String = mode.chars().take(4).collect();
+        assert!(
+            shows(&rt, &short, false),
+            "{screen:?}: mode '{short}' is not clean"
+        );
+    }
+}

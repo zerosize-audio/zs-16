@@ -7,7 +7,7 @@
 A TBD-compatible groovebox plugin for macOS, Windows and Linux: VST3, CLAP, AUv2 (macOS) and a standalone app. It compiles the open-source [CTAG TBD](https://github.com/ctag-fh-kiel/ctag-tbd) DSP engine from the [dadamachines TBD-16 firmware](https://github.com/dadamachines/ctag-tbd) and wraps it in a playable copy of the TBD-16 front panel, so you can run the GrooveBoxRack and its sound processors in a DAW.
 
 <p align="center">
-  <img src="docs/panel.jpg" width="600" alt="ZS-16 front panel: OLED showing a synth track's Sound page, four encoders, function buttons and 16 step buttons with the pattern lit in green">
+  <img src="docs/panel.jpg" width="600" alt="ZS-16 front panel playing a demo groove: the OLED shows track 1's Sound page with its frequency, tone, decay and dirt graphics; the step LEDs show the pattern in green, parameter locks in pink and the playhead in blue">
 </p>
 
 > [!IMPORTANT]
@@ -35,13 +35,13 @@ A TBD-compatible groovebox plugin for macOS, Windows and Linux: VST3, CLAP, AUv2
 - Loads the factory SD-card library (kits, presets, samples), `.tbd` sample ROMs, user WAVs, kit and preset JSON, and firmware files (`.uf2`, `.bin`, `.dylib`/`.so` DSP modules).
 - Locks to the host's tempo, transport and song position (see [Syncing to your DAW](#syncing-to-your-daw)), takes MIDI in, sends sequencer MIDI out, and saves its state with the DAW project.
 
-| Boot | Project menu | CTAG plugin browser |
-| :---: | :---: | :---: |
-| <img src="docs/splash.jpg" width="260" alt="Boot splash"> | <img src="docs/project.jpg" width="260" alt="Project / SD card menu"> | <img src="docs/plugins.jpg" width="260" alt="CTAG plugin browser"> |
+<p align="center">
+  <img src="docs/screens.jpg" width="800" alt="Eight OLED screens: mix levels, FX1 delay, FX2 reverb, master and compressor, tempo and clock, pattern select, track mixer and the CTAG plugin browser">
+</p>
 
 ## Status
 
-Early: version 0.1 is a preview release.
+Early: the 0.1 releases are previews.
 
 | Platform | Formats | State |
 | --- | --- | --- |
@@ -197,15 +197,17 @@ cargo run -p xtask -- bundle-all
 
 Everything lands in `target/bundled/` (or under `$CARGO_TARGET_DIR`), laid out like a release archive. On macOS each bundle is ad-hoc signed and its signature checked. The build fails if the dadamachines WebUI (`sdcard_image/www`) ends up anywhere in the output: it is proprietary and not covered by the GPL, so it is never redistributed.
 
-The screenshots in this README come from the renderer itself:
+The screenshots in this README come from the renderer itself. `--demo` plays the demo grooves to mid-bar with a few parameter locks set; `--track` picks the track shown (default 1) and `--size` the image width in pixels (default 1200):
 
 ```bash
-cargo run --release --bin tbd16-standalone -- --screenshot panel.png --playing
+cargo run --release --bin tbd16-standalone -- --screenshot panel.png --demo
 ```
 
 ```bash
-cargo run --release --bin tbd16-standalone -- --screenshot menu.png --screen project   # also: splash, plugins, global, firmware
+cargo run --release --bin tbd16-standalone -- --screenshot mixer.png --demo --screen mixer
 ```
+
+`--screen` takes `splash`, `project`, `plugins`, `global`, `firmware`, `mixer`, `trackmix`, `tempo`, `fx1`, `fx2`, `master` or `patterns`. Ready-made images for sharing are in [`docs/social/`](docs/social).
 
 ## How it is put together
 
@@ -222,7 +224,7 @@ cargo run --release --bin tbd16-standalone -- --screenshot menu.png --screen pro
 ## Known issues
 
 - **Some loads can drop a block of audio.** File reading, WAV decoding and saving run outside the lock the audio thread uses. A few steps inside the upstream C++ engine still touch the disk while holding it: applying a sample ROM, switching a kit or CTAG plugin, and registering a user WAV. While one of those runs, the plugin outputs silence for that block instead of stalling the host.
-- **Instances share engine state.** Sample-ROM and kit data in the C++ layer are process-wide, as on the hardware. Access is locked, so two instances are safe, but loading a ROM in one changes it for the other.
+- **Instances share engine state.** Sample-ROM and kit data in the C++ layer are process-wide, as on the hardware. Access is locked, so two instances are safe, but loading a ROM, switching the sample kit or loading an SD-card folder in one changes it for the other.
 - **Timing grid.** MIDI reaches the engine on its 32-frame (0.7 ms at 44.1 kHz) block grid, and the plugin reports one block of latency to the host.
 - **No right-click menu on Windows and Linux.** Use FUNC 1 or drag and drop to load files there.
 - **Not notarized, not code-signed on Windows.** See the [macOS note](#macos-unsigned-builds) above. Windows SmartScreen may warn about the standalone app.

@@ -3839,7 +3839,7 @@ impl Tbd16Runtime {
                     self.sequencer.bpm,
                     self.sequencer.playing,
                     self.record_mode != RecordMode::Off,
-                    "TRK MIX",
+                    "TR MIX",
                     tr.mode.label(),
                     pat.length,
                     tr.active_pattern + 1,
