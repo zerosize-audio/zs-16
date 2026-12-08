@@ -6,6 +6,8 @@ All notable changes to ZS-16 are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-08
+
 ### Changed
 
 - The Input track starts at 0 dB gain, as on the hardware, instead of -39 dB.
@@ -89,6 +91,7 @@ First public preview.
   that follows loops, seeks and count-ins. MIDI in, sequencer MIDI out with a
   note-off for every note, and state saved with the DAW project.
 
-[Unreleased]: https://github.com/zerosize-audio/zs-16/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/zerosize-audio/zs-16/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/zerosize-audio/zs-16/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/zerosize-audio/zs-16/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/zerosize-audio/zs-16/releases/tag/v0.1.0
