@@ -973,6 +973,12 @@ impl CtagEngine {
         self.pending_midi.push(bytes);
     }
 
+    /// Bytes queued by [`Self::queue_midi`] and [`Self::queue_cc14`] that the next block has not
+    /// consumed yet. For tests and diagnostics.
+    pub fn queued_midi(&self) -> &[u8] {
+        &self.pending_midi.buf
+    }
+
     /// Queues a 14-bit (0..=16383) value for groovebox controller `ctrl` on `channel`, the
     /// resolution "nrpm" machine parameters take. Ordered with the other queued MIDI.
     pub fn queue_cc14(&mut self, channel: u8, ctrl: u8, value: u16) {

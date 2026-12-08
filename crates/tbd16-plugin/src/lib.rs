@@ -20,6 +20,7 @@ use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
 use parking_lot::Mutex;
 
+use tbd16_core::ui_state::GlobalFxState;
 use tbd16_core::{HostSync, HostTransport, PendingRecording, Tbd16Runtime, TimedMidi};
 use tbd16_dsp::{CTAG_BLOCK_FRAMES, CTAG_NATIVE_SAMPLE_RATE};
 
@@ -97,14 +98,32 @@ fn percent_param(name: &str, default: f32) -> FloatParam {
         .with_value_to_string(formatters::v2s_f32_percentage(0))
 }
 
+/// Host value (0..1) of an engine 0..4095 control.
+fn unit(v: i32) -> f32 {
+    v as f32 / 4095.0
+}
+
+/// Host defaults of the four global FX parameters: the runtime's own starting values, so a new
+/// instance shows what it plays. Order: master level, FX1 delay, FX2 reverb, master drive.
+fn fx_defaults() -> [f32; 4] {
+    let fx = GlobalFxState::default();
+    [
+        unit(fx.master_level),
+        unit(fx.delay_level),
+        unit(fx.reverb_level),
+        unit(fx.master_drive),
+    ]
+}
+
 impl Tbd16Params {
     fn new(runtime: Arc<Mutex<Tbd16Runtime>>) -> Self {
+        let [gain, delay, reverb, drive] = fx_defaults();
         Self {
             state: RuntimeState(runtime),
-            master_gain: percent_param("Master Level", 0.5),
-            delay_wet: percent_param("FX1 Delay", 0.37),
-            reverb_wet: percent_param("FX2 Reverb", 0.49),
-            master_drive: percent_param("Master Drive", 0.0),
+            master_gain: percent_param("Master Level", gain),
+            delay_wet: percent_param("FX1 Delay", delay),
+            reverb_wet: percent_param("FX2 Reverb", reverb),
+            master_drive: percent_param("Master Drive", drive),
             host_sync: BoolParam::new("DAW Transport Sync", true),
             midi_out_all: BoolParam::new("MIDI Out All Tracks", false),
             midi_control_channel: IntParam::new(
@@ -130,6 +149,7 @@ impl Default for Tbd16Plugin {
         // nih-plug constructs plugins through `Default`, so there is no error path to the host.
         let runtime = Tbd16Runtime::new().expect("create the DSP engine");
         let runtime = Arc::new(Mutex::new(runtime));
+        let [gain, delay, reverb, drive] = fx_defaults();
         Self {
             params: Arc::new(Tbd16Params::new(runtime.clone())),
             runtime,
@@ -138,10 +158,10 @@ impl Default for Tbd16Plugin {
             midi_in: Vec::with_capacity(MIDI_QUEUE_CAPACITY),
             pending_reset: false,
             host_sync: HostSync::default(),
-            last_master_gain: 0.5,
-            last_delay_wet: 0.37,
-            last_reverb_wet: 0.49,
-            last_drive: 0.0,
+            last_master_gain: gain,
+            last_delay_wet: delay,
+            last_reverb_wet: reverb,
+            last_drive: drive,
             last_midi_out_all: false,
         }
     }
@@ -466,6 +486,66 @@ mod tests {
             offset: 0,
             bytes: [status, note, vel],
         }
+    }
+
+    #[test]
+    fn host_fx_defaults_are_what_the_runtime_starts_with() {
+        let plugin = Tbd16Plugin::default();
+        let rt = plugin.runtime.lock();
+        let fx = &rt.global_fx;
+        for (param, last, engine) in [
+            (
+                &plugin.params.master_gain,
+                plugin.last_master_gain,
+                fx.master_level,
+            ),
+            (
+                &plugin.params.delay_wet,
+                plugin.last_delay_wet,
+                fx.delay_level,
+            ),
+            (
+                &plugin.params.reverb_wet,
+                plugin.last_reverb_wet,
+                fx.reverb_level,
+            ),
+            (
+                &plugin.params.master_drive,
+                plugin.last_drive,
+                fx.master_drive,
+            ),
+        ] {
+            assert_eq!(param.default_plain_value(), last, "{}", param.name());
+            assert_eq!(
+                (param.value() * 4095.0).round() as i32,
+                engine,
+                "{}",
+                param.name()
+            );
+        }
+        assert!(plugin.params.host_sync.value());
+        assert!(!plugin.params.midi_out_all.value());
+        assert_eq!(plugin.params.midi_control_channel.value(), 16);
+    }
+
+    #[test]
+    fn host_state_saves_and_restores_the_whole_runtime() {
+        let plugin = Tbd16Plugin::default();
+        plugin.runtime.lock().sequencer.bpm = 141.0;
+        plugin.runtime.lock().sequencer.tracks[4].level = 777;
+        let saved = plugin.params.state.map(|json| json.clone());
+
+        let other = Tbd16Plugin::default();
+        other.params.state.set(saved.clone());
+        {
+            let rt = other.runtime.lock();
+            assert_eq!(rt.sequencer.bpm, 141.0);
+            assert_eq!(rt.sequencer.tracks[4].level, 777);
+        }
+        // A damaged state is ignored rather than half-applied
+        other.params.state.set("{not json".to_string());
+        assert_eq!(other.runtime.lock().sequencer.bpm, 141.0);
+        assert_eq!(other.params.state.map(|j| j.clone()), saved);
     }
 
     #[test]

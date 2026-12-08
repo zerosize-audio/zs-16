@@ -476,7 +476,17 @@ CtagEngineHandle *ctag_engine_create(const char *sdcard_root, const char *srom_p
             if (need_rom) rom_image = read_file(rom); // outside the exclusive lock
         }
 
+        // Check under the shared lock first: the exclusive lock silences every other instance's
+        // audio for a block, so take it only when the shared sample state has to change.
+        bool shared_state_changes;
         {
+            std::shared_lock<std::shared_mutex> sl(g_sample_mutex);
+            shared_state_changes =
+                !g_keepalive_rom || (!sd.empty() && CTAG::RESOURCES::sdcardRoot != sd) ||
+                (g_keepalive_rom->GetNumberSlices() == 0 && !CTAG::RESOURCES::sdcardRoot.empty()) ||
+                (rom_image && g_loaded_srom_path.empty());
+        }
+        if (shared_state_changes) {
             std::unique_lock<std::shared_mutex> xl(g_sample_mutex);
             bool root_changed = false;
             if (!sd.empty() && CTAG::RESOURCES::sdcardRoot != sd) {

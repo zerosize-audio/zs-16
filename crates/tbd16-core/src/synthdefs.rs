@@ -218,3 +218,86 @@ impl MachineParamDef {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(id: &str, name: &str, ty: &str) -> MachineParamDef {
+        MachineParamDef {
+            id: id.into(),
+            name: name.into(),
+            param_type: ty.into(),
+            ctrl: 8,
+            def: 0,
+        }
+    }
+
+    #[test]
+    fn values_scale_between_7_and_12_bit() {
+        let cc = p("x", "X", "cc");
+        let nrpm = p("x", "X", "nrpm");
+        assert_eq!((cc.max_value(), nrpm.max_value()), (127, 4095));
+        assert_eq!(cc.normalize(127), 1.0);
+        assert_eq!(cc.normalize(-5), 0.0);
+        assert_eq!(nrpm.normalize(9999), 1.0);
+        assert_eq!(cc.to_midi_cc7(200), 127);
+        assert_eq!(nrpm.to_midi_cc7(4095), 127);
+        assert_eq!(nrpm.to_midi_cc7(2048), 63);
+        assert_eq!(nrpm.to_midi_cc7(-1), 0);
+    }
+
+    #[test]
+    fn oled_values_use_the_parameter_unit() {
+        let f = |id: &str, name: &str, ty: &str, v: i32| p(id, name, ty).format_oled_value(v);
+        assert_eq!(f("cutoff", "Cut", "cc", 0), "20Hz");
+        assert_eq!(f("x", "Freq", "cc", 127), "20.0k");
+        assert_eq!(f("decay", "Dec", "cc", 0), "5ms");
+        assert_eq!(f("release", "Rel", "nrpm", 4095), "2.0s");
+        assert_eq!(f("pan", "Pan", "cc", 64), "C");
+        assert_eq!(f("pan", "Pan", "nrpm", 0), "L50");
+        assert_eq!(f("pan", "Pan", "nrpm", 4095), "R50");
+        assert_eq!(f("tune", "Tune", "nrpm", 4095), "+24");
+        assert_eq!(f("pitch", "Pitch", "nrpm", 0), "-24");
+        assert_eq!(f("level", "Level", "cc", 127), "100%");
+    }
+
+    #[test]
+    fn every_factory_parameter_formats_and_has_a_graphic() {
+        let defs = SynthDefinitions::load_embedded();
+        for m in &defs.machines {
+            for pdef in &m.parameters {
+                for v in [0, pdef.def, pdef.max_value()] {
+                    assert!(
+                        !pdef.format_oled_value(v).is_empty(),
+                        "{}.{}",
+                        m.id,
+                        pdef.id
+                    );
+                }
+                let _ = pdef.graphic_kind();
+            }
+        }
+        assert_eq!(defs.machine_map().len(), defs.machines.len());
+        assert!(defs.track_by_index(0).is_some());
+        assert!(defs.track_by_index(999).is_none());
+    }
+
+    #[test]
+    fn definitions_load_from_an_sd_card_file() {
+        let dir = crate::test_util::unique_temp_dir("synthdefs");
+        let good = dir.join("synthdefinitions.json");
+        std::fs::write(&good, EMBEDDED_SYNTHDEFS_JSON).unwrap();
+        let loaded = SynthDefinitions::load_from_file(&good).unwrap();
+        assert_eq!(
+            loaded.machines.len(),
+            SynthDefinitions::load_embedded().machines.len()
+        );
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, b"{\"machines\": 3}").unwrap();
+        let err = SynthDefinitions::load_from_file(&bad).unwrap_err();
+        assert!(err.contains("Failed to parse"), "{err}");
+        assert!(SynthDefinitions::load_from_file(&dir.join("none.json")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

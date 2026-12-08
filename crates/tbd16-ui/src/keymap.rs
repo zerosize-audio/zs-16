@@ -365,6 +365,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_control_has_a_unique_name_and_label() {
+        let all = Control::all();
+        assert_eq!(all.len(), 35);
+        let names: std::collections::HashSet<_> = all.iter().map(|c| c.name()).collect();
+        let labels: std::collections::HashSet<_> = all.iter().map(|c| c.label()).collect();
+        assert_eq!(names.len(), all.len());
+        assert_eq!(labels.len(), all.len());
+        assert_eq!(Control::button(ButtonId::Func3).label(), "x");
+        assert_eq!(Control::button(ButtonId::Step(15)).name(), "step16");
+        for (i, e) in [
+            EncoderId::Knob1,
+            EncoderId::Knob2,
+            EncoderId::Knob3,
+            EncoderId::Knob4,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(Control::encoder(e), Control::EncoderPush(i as u8));
+            assert_eq!(Control::encoder_id(i as u8), e);
+            assert_eq!(Control::encoder(e).label(), format!("Knob {} push", i + 1));
+        }
+        assert_eq!(Control::Back.label(), "Back");
+    }
+
+    #[test]
+    fn key_labels_are_short() {
+        assert_eq!(key_label("KeyQ"), "Q");
+        assert_eq!(key_label("Digit7"), "7");
+        assert_eq!(key_label("Numpad4"), "Num 4");
+        assert_eq!(key_label("ShiftLeft"), "LShf");
+        assert_eq!(key_label("ArrowDown"), "Dn");
+        assert_eq!(key_label("Backslash"), "\\");
+        assert_eq!(key_label("F5"), "F5");
+        let alt = if cfg!(target_os = "macos") {
+            "LOpt"
+        } else {
+            "LAlt"
+        };
+        assert_eq!(key_label("AltLeft"), alt);
+        let meta = if cfg!(target_os = "macos") {
+            "RCmd"
+        } else {
+            "RWin"
+        };
+        assert_eq!(key_label("MetaRight"), meta);
+        for code in [
+            "ShiftRight",
+            "AltRight",
+            "ControlLeft",
+            "ControlRight",
+            "MetaLeft",
+            "ArrowUp",
+            "ArrowLeft",
+            "ArrowRight",
+            "Space",
+            "Enter",
+            "BracketLeft",
+            "BracketRight",
+            "Semicolon",
+            "Quote",
+            "Comma",
+            "Period",
+            "Slash",
+            "Backquote",
+            "Minus",
+            "Equal",
+            "Escape",
+            "Backspace",
+        ] {
+            let label = key_label(code);
+            assert!(!label.is_empty() && label.len() <= 4, "{code} -> {label}");
+        }
+    }
+
+    #[test]
+    fn a_saved_keymap_loads_back() {
+        let dir = std::env::temp_dir().join(format!("zs16-keymap-{}", std::process::id()));
+        let path = dir.join("nested/keymap.json");
+        let mut map = Keymap::default();
+        map.clear(Control::button(ButtonId::Play));
+        map.bind("KeyP", Control::button(ButtonId::Play));
+        map.save(&path).unwrap();
+        let (loaded, warning) = Keymap::load(&path);
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(
+            loaded.keys_for(Control::button(ButtonId::Play)),
+            vec!["KeyP"]
+        );
+        assert_eq!(loaded.to_json(), map.to_json());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(Keymap::default_path().ends_with("keymap.json"));
+    }
+
+    #[test]
+    fn malformed_bindings_are_explained() {
+        let err = Keymap::from_json(r#"{"bindings":{"play":"KeyP"}}"#).unwrap_err();
+        assert!(err.contains("list of key names"), "{err}");
+        let err = Keymap::from_json(r#"{"bindings":{"play":[1]}}"#).unwrap_err();
+        assert!(err.contains("list of key names"), "{err}");
+        let err = Keymap::from_json(r#"{"bindings":{"plya":[]}}"#).unwrap_err();
+        assert!(err.contains("unknown control"), "{err}");
+        assert!(Keymap::from_json(r#"{"version":1}"#).is_err());
+    }
+
+    #[test]
     fn defaults_cover_every_step_and_have_unique_keys() {
         let map = Keymap::default();
         for i in 0..16u8 {

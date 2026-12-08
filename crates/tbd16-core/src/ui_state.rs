@@ -414,6 +414,9 @@ pub struct Tbd16Runtime {
     pub func4_held: bool,
     pub func5_held: bool,
     pub held_step: Option<usize>,
+    /// Active step (pattern index) pressed in step-record mode: it is removed when its button is
+    /// released, unless a parameter was locked on it while it was held.
+    pub(crate) step_off_on_release: Option<usize>,
     pub last_touched_knob: Option<usize>,
 
     // Visual encoder rotation angles (radians) for subtle tactile cap rotation feedback
@@ -523,6 +526,7 @@ impl Tbd16Runtime {
             func4_held: false,
             func5_held: false,
             held_step: None,
+            step_off_on_release: None,
             last_touched_knob: Some(0),
             encoder_angles: [0.0; 4],
             toast: None,
@@ -588,6 +592,7 @@ impl Tbd16Runtime {
         self.screen = snap.screen;
         self.overlay = Overlay::None;
         self.held_step = None;
+        self.step_off_on_release = None;
         self.param_page = 0;
         self.step_page = 0;
 
@@ -620,6 +625,13 @@ impl Tbd16Runtime {
     }
 
     pub fn spi_command(&mut self, req: SpiRequest) -> SpiResponse {
+        // A plugin switch also updates the firmware info and, for the groovebox, the tracks
+        if let SpiRequest::SetActivePlugin { plugin_id } = &req {
+            return match self.switch_ctag_plugin(plugin_id) {
+                Ok(()) => SpiResponse::Ok(plugin_id.clone()),
+                Err(e) => SpiResponse::Err(e),
+            };
+        }
         let resp = execute_spi_command(&mut self.engine, &self.firmware, req);
         self.ctag_active_params = self.engine.get_param_specs();
         resp
@@ -1192,25 +1204,12 @@ impl Tbd16Runtime {
     /// Sends machine parameter `pidx` of track `ti` to the engine at its full resolution:
     /// 14-bit for 12-bit ("nrpm") parameters, a plain CC otherwise.
     fn send_machine_param(&mut self, ti: usize, pidx: usize) {
-        let tr = &self.sequencer.tracks[ti];
-        let Some(pdef) = self
-            .defs
-            .machine_by_id(tr.active_machine_id())
-            .and_then(|m| m.parameters.get(pidx))
-        else {
-            return;
-        };
-        let val = tr.param_values.get(pidx).copied().unwrap_or(pdef.def);
-        let ch = tr.midi_channel & 0x0F;
-        let cc = param_cc(tr.base_cc, pdef.ctrl);
-        if pdef.param_type == "nrpm" {
-            // 0..=4095 onto 0..=16383: the rack scales back by 4096/16384, exactly.
-            self.engine
-                .queue_cc14(ch, cc, (val.clamp(0, 4095) as u16) << 2);
-        } else {
-            self.engine
-                .queue_midi(&[0xB0 | ch, cc, pdef.to_midi_cc7(val)]);
-        }
+        queue_machine_param(
+            &mut self.engine,
+            &self.defs,
+            &self.sequencer.tracks[ti],
+            pidx,
+        );
     }
 
     pub fn press_button(&mut self, btn: ButtonId) -> UiAction {
@@ -1413,9 +1412,16 @@ impl Tbd16Runtime {
                 let s = idx as usize;
                 if self.held_step == Some(s) {
                     self.held_step = None;
+                    if let Some(step_idx) = self.step_off_on_release.take() {
+                        let pat =
+                            self.sequencer.tracks[self.active_track].active_pattern_data_mut();
+                        if let Some(st) = pat.steps.get_mut(step_idx) {
+                            st.active = false;
+                        }
+                    }
                 }
                 if let Overlay::StepEditor(es) = self.overlay {
-                    if es == s {
+                    if es == self.step_page * 16 + s {
                         self.overlay = Overlay::None;
                     }
                 }
@@ -2058,11 +2064,16 @@ impl Tbd16Runtime {
             let ch = tr.midi_channel & 0x0F;
             let pat = tr.active_pattern_data_mut();
             if step_idx < pat.steps.len() {
-                pat.steps[step_idx].active = !pat.steps[step_idx].active;
-                let now_active = pat.steps[step_idx].active;
-                let step_note = pat.steps[step_idx].note;
-                if now_active {
-                    let note = if is_drum { drum_note } else { step_note };
+                if pat.steps[step_idx].active {
+                    // Removed on release, so the step can be held to lock parameters on it
+                    self.step_off_on_release = Some(step_idx);
+                } else {
+                    pat.steps[step_idx].active = true;
+                    let note = if is_drum {
+                        drum_note
+                    } else {
+                        pat.steps[step_idx].note
+                    };
                     self.engine.queue_midi(&[0x90 | ch, note, 110]);
                     tr.trigger_flash = 1.0;
                 }
@@ -2338,8 +2349,9 @@ impl Tbd16Runtime {
                         };
 
                         if let Some(hs) = self.held_step {
-                            // Parameter Lock!
+                            // Parameter Lock! The held step keeps playing
                             let step_idx = self.step_page * 16 + hs;
+                            self.step_off_on_release = None;
                             let tr = &mut self.sequencer.tracks[self.active_track];
                             let base_val = tr.param_values.get(pidx).copied().unwrap_or(pdef.def);
                             let pat = tr.active_pattern_data_mut();
@@ -3086,6 +3098,7 @@ impl Tbd16Runtime {
                 if let Some(hs) = self.held_step {
                     // Hold Step + Click Knob -> clear parameter lock for that step (official TBD-16)
                     let step_idx = self.step_page * 16 + hs;
+                    self.step_off_on_release = None;
                     let pat = self.sequencer.tracks[self.active_track].active_pattern_data_mut();
                     if step_idx < pat.steps.len() {
                         pat.steps[step_idx].plocks.remove(&pidx);
@@ -3142,7 +3155,8 @@ impl Tbd16Runtime {
                     0 => {
                         tr.muted = !tr.muted;
                         let muted = tr.muted;
-                        let _ = self.engine.set_track_mute(self.active_track as u8, muted);
+                        // Through the solo-aware sync, so a solo elsewhere still silences it
+                        self.sync_track_mutes_to_engine();
                         self.show_toast(format!(
                             "T{} {}",
                             self.active_track + 1,
@@ -3557,31 +3571,40 @@ impl Tbd16Runtime {
     }
 
     fn cycle_active_track_machine(&mut self, dir: i32) {
-        let tr = &mut self.sequencer.tracks[self.active_track];
-        let n = tr.available_machines.len();
+        let ti = self.active_track;
+        let n = self.sequencer.tracks[ti].available_machines.len();
         if n <= 1 {
             return;
         }
-        tr.machine_idx = (tr.machine_idx as i32 + dir).rem_euclid(n as i32) as usize;
-        // Locks/automation are parameter indices of the old machine: drop them
-        tr.clear_param_locks_and_automation();
-        let mid = tr.active_machine_id().to_string();
-        if let Some(mdef) = self.defs.machine_by_id(&mid) {
-            tr.param_values = mdef.parameters.iter().map(|p| p.def).collect();
-            if mid == "ro" && tr.param_values.len() > 10 && tr.param_values[10] == 64 {
-                tr.param_values[10] = 96; // +1.0x natural forward speed
-            }
-        }
-        let vm = self.sd_library.volmult_for_machine(&mid);
-        let _ = self
-            .engine
-            .set_track_machine(self.active_track as u8, &mid, vm);
+        let idx = (self.sequencer.tracks[ti].machine_idx as i32 + dir).rem_euclid(n as i32);
+        self.select_track_machine(ti, idx as usize);
+        let mid = self.sequencer.tracks[ti].active_machine_id().to_string();
         self.param_page = 0;
         self.show_toast(format!(
             "T{} -> {}",
             self.active_track + 1,
             mid.to_uppercase()
         ));
+    }
+
+    /// Switches track `ti` to its machine number `idx`, starting it from that machine's defaults
+    /// in both the track state and the engine (the rack keeps a track's controller values across
+    /// machine changes, so the new machine would otherwise play with the old one's settings).
+    pub(crate) fn select_track_machine(&mut self, ti: usize, idx: usize) {
+        let tr = &mut self.sequencer.tracks[ti];
+        if idx >= tr.available_machines.len() {
+            return;
+        }
+        tr.machine_idx = idx;
+        // Locks/automation are parameter indices of the old machine: drop them
+        tr.clear_param_locks_and_automation();
+        let mid = tr.active_machine_id().to_string();
+        tr.param_values = crate::sequencer::machine_default_params(&self.defs, &mid);
+        let vm = self.sd_library.volmult_for_machine(&mid);
+        let _ = self.engine.set_track_machine(ti as u8, &mid, vm);
+        for pidx in 0..self.sequencer.tracks[ti].param_values.len() {
+            self.send_machine_param(ti, pidx);
+        }
     }
 
     fn active_track_param_count(&self) -> usize {
@@ -4986,16 +5009,48 @@ impl Tbd16Runtime {
     }
 }
 
+/// Sends machine parameter `pidx` of `tr` to the engine at its full resolution: 14-bit for
+/// 12-bit ("nrpm") parameters, a plain CC otherwise.
+fn queue_machine_param(
+    engine: &mut CtagEngine,
+    defs: &SynthDefinitions,
+    tr: &crate::sequencer::TrackState,
+    pidx: usize,
+) {
+    let Some(pdef) = defs
+        .machine_by_id(tr.active_machine_id())
+        .and_then(|m| m.parameters.get(pidx))
+    else {
+        return;
+    };
+    let val = tr.param_values.get(pidx).copied().unwrap_or(pdef.def);
+    let ch = tr.midi_channel & 0x0F;
+    let cc = param_cc(tr.base_cc, pdef.ctrl);
+    if pdef.param_type == "nrpm" {
+        // 0..=4095 onto 0..=16383: the rack scales back by 4096/16384, exactly.
+        engine.queue_cc14(ch, cc, (val.clamp(0, 4095) as u16) << 2);
+    } else {
+        engine.queue_midi(&[0xB0 | ch, cc, pdef.to_midi_cc7(val)]);
+    }
+}
+
+/// Puts the whole groovebox state (machines, sound parameters, mixer, global FX) into the engine,
+/// after a plugin (re)load, a project or kit load or a new sample ROM.
 pub(crate) fn sync_all_tracks_to_engine(
     engine: &mut CtagEngine,
     seq: &Sequencer,
-    _defs: &SynthDefinitions,
+    defs: &SynthDefinitions,
     fx: &GlobalFxState,
 ) {
     for tr in &seq.tracks {
         let mid = tr.active_machine_id();
         let vm = SdCardLibrary::default_volmult_for_machine(mid);
         let _ = engine.set_track_machine(tr.index as u8, mid, vm);
+        // The rack starts a newly set machine from its defaults: restore the track's sound
+        let n_params = defs.machine_by_id(mid).map_or(0, |m| m.parameters.len());
+        for pidx in 0..n_params {
+            queue_machine_param(engine, defs, tr, pidx);
+        }
         let eff_muted = !seq.is_track_audible(tr.index);
         let _ = engine.set_track_mute(tr.index as u8, eff_muted);
         let ch = format!("ch{}", tr.index + 1);
@@ -5507,3 +5562,23 @@ mod midi_input_tests {
         assert_eq!(rt.sequencer.tracks[0].param_values[0], max);
     }
 }
+
+#[cfg(test)]
+mod test_rig;
+
+#[cfg(test)]
+mod panel_tests;
+
+#[cfg(test)]
+mod encoder_tests;
+
+#[cfg(test)]
+mod api_tests;
+#[cfg(test)]
+mod display_tests;
+#[cfg(test)]
+mod load_tests;
+#[cfg(test)]
+mod midi_note_tests;
+#[cfg(test)]
+mod state_tests;

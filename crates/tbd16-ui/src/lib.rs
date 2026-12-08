@@ -591,6 +591,102 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_over_a_knob_turns_it_one_detent() {
+        let mut ctrl = Tbd16HardwareController::new();
+        for enc in ENCODERS_MM.iter() {
+            let (nx, ny) = mm_to_norm(enc.x, enc.y);
+            assert!(matches!(
+                ctrl.on_scroll(nx, ny, 3.0).as_slice(),
+                [UiInputEvent::EncoderTurn(id, 1)] if *id == enc.id
+            ));
+            assert!(matches!(
+                ctrl.on_scroll(nx, ny, -0.5).as_slice(),
+                [UiInputEvent::EncoderTurn(id, -1)] if *id == enc.id
+            ));
+            assert!(ctrl.on_scroll(nx, ny, 0.05).is_empty(), "tiny scroll");
+        }
+        // Off the knobs, or with the key overlay open, scrolling does nothing
+        let step0 = all_step_buttons()[0];
+        let (nx, ny) = mm_to_norm(step0.x, step0.y);
+        assert!(ctrl.on_scroll(nx, ny, 3.0).is_empty());
+        ctrl.toggle_overlay();
+        let (nx, ny) = mm_to_norm(ENCODERS_MM[0].x, ENCODERS_MM[0].y);
+        assert!(ctrl.on_scroll(nx, ny, 3.0).is_empty());
+    }
+
+    #[test]
+    fn frames_are_redrawn_only_when_something_visible_changes() {
+        let mut ctrl = Tbd16HardwareController::new();
+        let snap = UiRenderSnapshot::default();
+        assert!(
+            ctrl.render_if_needed(Some(snap.clone())).is_some(),
+            "first frame"
+        );
+        assert!(
+            ctrl.render_if_needed(Some(snap.clone())).is_none(),
+            "unchanged"
+        );
+        assert!(ctrl.render_if_needed(None).is_none());
+
+        // Runtime changes: OLED, each LED group, knob angles
+        let mut changed = snap.clone();
+        changed.oled.pixels[100] = !changed.oled.pixels[100];
+        assert!(ctrl.render_if_needed(Some(changed.clone())).is_some());
+        changed.leds.step_rgb[3] = [1, 2, 3];
+        assert!(ctrl.render_if_needed(Some(changed.clone())).is_some());
+        changed.leds.rec_led_rgb = [9, 9, 9];
+        assert!(ctrl.render_if_needed(Some(changed.clone())).is_some());
+        changed.encoder_angles[2] += 0.5;
+        assert!(ctrl.render_if_needed(Some(changed.clone())).is_some());
+        assert!(ctrl.render_if_needed(Some(changed.clone())).is_none());
+
+        // Hovering a different control redraws; staying on it does not
+        let (nx, ny) = mm_to_norm(ENCODERS_MM[1].x, ENCODERS_MM[1].y);
+        ctrl.on_mouse_move(nx, ny);
+        assert!(ctrl.render_if_needed(None).is_some());
+        ctrl.on_mouse_move(nx, ny);
+        assert!(ctrl.render_if_needed(None).is_none());
+        let step0 = all_step_buttons()[0];
+        let (nx, ny) = mm_to_norm(step0.x, step0.y);
+        ctrl.on_mouse_move(nx, ny);
+        assert!(ctrl.render_if_needed(None).is_some());
+
+        // The key overlay replaces the screen while open
+        let before = ctrl.unpremultiplied_rgba();
+        ctrl.toggle_overlay();
+        assert!(ctrl.overlay_open());
+        ctrl.render_if_needed(None).expect("overlay frame");
+        assert_ne!(ctrl.unpremultiplied_rgba(), before);
+        ctrl.toggle_overlay();
+        assert!(!ctrl.overlay_open());
+        assert!(ctrl.render_if_needed(None).is_some());
+        assert_eq!(ctrl.unpremultiplied_rgba(), before);
+    }
+
+    #[test]
+    fn opening_the_key_overlay_releases_everything_held() {
+        let mut ctrl = Tbd16HardwareController::new();
+        ctrl.on_key("ShiftLeft", true);
+        let step0 = all_step_buttons()[0];
+        let (nx, ny) = mm_to_norm(step0.x, step0.y);
+        ctrl.on_mouse_down(nx, ny, 1);
+        let released = ctrl.toggle_overlay();
+        let releases = |b: ButtonId| {
+            released
+                .iter()
+                .filter(|e| matches!(e, UiInputEvent::ButtonRelease(r) if *r == b))
+                .count()
+        };
+        assert_eq!(releases(ButtonId::Shift), 1, "{released:?}");
+        assert_eq!(releases(ButtonId::Step(0)), 1, "{released:?}");
+        assert!(!ctrl.key_holds_button(ButtonId::Shift));
+        // Closing it releases nothing more
+        assert!(ctrl.toggle_overlay().is_empty());
+        assert!(Tbd16HardwareController::pick_file_for_action(UiAction::None).is_none());
+        assert_eq!(ctrl.canvas_size(), CANVAS_PX);
+    }
+
+    #[test]
     fn keyboard_shift_stays_held_across_mouse_clicks() {
         let mut ctrl = Tbd16HardwareController::new();
         let down = ctrl.on_key("ShiftLeft", true);

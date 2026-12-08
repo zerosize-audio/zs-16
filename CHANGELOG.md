@@ -6,6 +6,32 @@ All notable changes to ZS-16 are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The Input track starts at 0 dB gain, as on the hardware, instead of -39 dB.
+- Host defaults of Master Level, FX1 Delay and FX2 Reverb now match the levels
+  a new instance actually plays.
+
+### Fixed
+
+- Reloading a project, or a DAW session, now restores every track's sound;
+  before, only the mixer and effects came back and the machines played with
+  their default settings.
+- Changing a track's machine (from a firmware manifest, or the preset browser
+  of a track without presets) no longer leaves the new machine playing with
+  the old one's settings, which could silence a Rompler.
+- Plugin patch files are written atomically, and a damaged one is replaced
+  from the factory copy. Several instances or hosts loading at once could
+  corrupt the file, which silenced the groovebox or crashed it.
+- Adding a ZS-16 instance no longer drops a block of audio in the instances
+  already running.
+- Releasing a step on step pages 2–4 now closes the step editor.
+- Turning a knob while holding an active step (parameter lock) no longer
+  turns the step off on release.
+- Muting a track on the track mixer screen now respects another track's solo.
+- Plugin switches over the SPI command interface now update the firmware info
+  and, for the groovebox, the tracks.
+
 ## [0.1.1] - 2026-12-07
 
 ### Added

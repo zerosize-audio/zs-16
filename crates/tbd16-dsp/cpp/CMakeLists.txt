@@ -191,9 +191,11 @@ file(GLOB CTAG_SP_SRCS
     "${SP_DIR}/SimpleComp/*.cpp"
     "${SP_DIR}/rack/*.cpp"
 )
-# Replace single-instance static pool allocator & hardcoded-path sample ROM model with plugin-safe versions
+# Replace single-instance static pool allocator, hardcoded-path sample ROM model and
+# non-atomic JSON store with plugin-safe versions
 list(FILTER CTAG_SP_SRCS EXCLUDE REGEX "ctagSPAllocator\\.cpp$")
 list(FILTER CTAG_SP_SRCS EXCLUDE REGEX "ctagSampleRomModel\\.cpp$")
+list(FILTER CTAG_SP_SRCS EXCLUDE REGEX "ctagDataModelBase\\.cpp$")
 
 set(FAKE_IDF_SRCS
     "${SIM_DIR}/fake-idf/esp_heap_caps.c"
@@ -212,6 +214,7 @@ add_library(ctag_ffi STATIC
     ${FAKE_IDF_SRCS}
     "${CMAKE_CURRENT_SOURCE_DIR}/ctag_allocator_vst.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ctag_sample_rom_model_vst.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ctag_data_model_base_vst.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ctag_ffi.cpp"
 )
 

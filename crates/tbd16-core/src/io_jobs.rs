@@ -596,8 +596,8 @@ impl Tbd16Runtime {
             tr.clear_param_locks_and_automation();
         }
         tr.machine_idx = ro_idx;
-        if let Some(mdef) = self.defs.machine_by_id("ro") {
-            tr.param_values = mdef.parameters.iter().map(|p| p.def).collect();
+        if self.defs.machine_by_id("ro").is_some() {
+            tr.param_values = crate::sequencer::machine_default_params(&self.defs, "ro");
             if tr.param_values.len() >= 12 {
                 tr.param_values[0] = bank as i32; // Bank
                 tr.param_values[1] = slice_in_bank as i32; // Slice
@@ -918,18 +918,16 @@ impl Tbd16Runtime {
                 }
                 if let Some(machines) = &manifest.track_machines {
                     for (tr_idx, mid) in machines {
-                        let Some(t) = self.sequencer.tracks.get_mut(*tr_idx as usize) else {
+                        let ti = *tr_idx as usize;
+                        let Some(t) = self.sequencer.tracks.get(ti) else {
                             continue;
                         };
                         let Some(pos) = t.available_machines.iter().position(|m| m == mid) else {
                             continue;
                         };
                         if pos != t.machine_idx {
-                            t.clear_param_locks_and_automation();
+                            self.select_track_machine(ti, pos);
                         }
-                        t.machine_idx = pos;
-                        let vm = self.sd_library.volmult_for_machine(mid);
-                        let _ = self.engine.set_track_machine(*tr_idx, mid, vm);
                     }
                 }
                 if let Some(params) = &params_json {

@@ -244,6 +244,26 @@ fn default_one_u8() -> u8 {
     1
 }
 
+/// Rompler Speed parameter: 64 is a 0.0x scrub-stop in RackRompler, 96 is +1.0x forward.
+const RO_SPEED: usize = 10;
+/// Input Gain at 0 dB (-60..+24 dB over 0..4095), as the firmware's default input preset sets it.
+const INP_UNITY_GAIN: i32 = 2925;
+
+/// The values a track starts machine `mid` with: the synth definition defaults, except where those
+/// would leave the machine silent (Rompler stopped, Input at -39 dB).
+pub fn machine_default_params(defs: &SynthDefinitions, mid: &str) -> Vec<i32> {
+    let mut values: Vec<i32> = defs
+        .machine_by_id(mid)
+        .map(|m| m.parameters.iter().map(|p| p.def).collect())
+        .unwrap_or_default();
+    match mid {
+        "ro" if values.get(RO_SPEED) == Some(&64) => values[RO_SPEED] = 96,
+        "inp" if !values.is_empty() => values[0] = INP_UNITY_GAIN,
+        _ => {}
+    }
+    values
+}
+
 pub fn is_external_midi_machine(id: &str) -> bool {
     matches!(id, "extdrum" | "extsynth")
 }
@@ -692,13 +712,7 @@ impl Sequencer {
                 .unwrap_or_else(|| vec!["ro".to_string()]);
 
             let default_machine = available_machines.first().cloned().unwrap_or_default();
-            let mut param_values: Vec<i32> = defs
-                .machine_by_id(&default_machine)
-                .map(|m| m.parameters.iter().map(|p| p.def).collect())
-                .unwrap_or_default();
-            if default_machine == "ro" && param_values.len() > 10 && param_values[10] == 64 {
-                param_values[10] = 96; // +1.0x natural forward speed (64 is 0.0x scrub-stop in RackRompler)
-            }
+            let param_values = machine_default_params(defs, &default_machine);
 
             let default_note = if is_drum { drum_note } else { 48 };
             let patterns = (0..NUM_PATTERNS)
@@ -2347,3 +2361,6 @@ mod tests {
         assert!(st.plocks.is_empty());
     }
 }
+
+#[cfg(test)]
+mod feature_tests;

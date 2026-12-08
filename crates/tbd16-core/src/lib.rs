@@ -190,10 +190,7 @@ mod tests {
                 }
                 // Switch active track and machine using exact runtime path
                 rt.active_track = track_idx;
-                rt.sequencer.tracks[track_idx].machine_idx = m_idx;
-                let _ = rt
-                    .engine
-                    .set_track_machine(track_idx as u8, machine_id, 1.0);
+                rt.select_track_machine(track_idx, m_idx);
                 // Flush residual tails from previous machine
                 let mut flush_l = vec![0.0f32; 4096];
                 let mut flush_r = vec![0.0f32; 4096];

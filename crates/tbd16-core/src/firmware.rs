@@ -446,4 +446,221 @@ mod tests {
         assert!(inspect_firmware_path(&p).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// One 512-byte UF2 block carrying `payload` (at most 476 bytes).
+    fn uf2_block(flags: u32, family: u32, n_blocks: u32, payload: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 512];
+        b[0..4].copy_from_slice(&0x0A32_4655u32.to_le_bytes());
+        b[4..8].copy_from_slice(&0x9E5D_5157u32.to_le_bytes());
+        b[8..12].copy_from_slice(&flags.to_le_bytes());
+        b[12..16].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        b[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        b[24..28].copy_from_slice(&n_blocks.to_le_bytes());
+        b[28..32].copy_from_slice(&family.to_le_bytes());
+        b[32..32 + payload.len()].copy_from_slice(payload);
+        b[508..512].copy_from_slice(&0x0AB1_6F30u32.to_le_bytes());
+        b
+    }
+
+    /// An ESP32 image with an app descriptor (version, project, IDF version) and `extra` after it.
+    fn esp32_image(extra: &[u8]) -> Vec<u8> {
+        let mut d = vec![0xE9u8, 0, 0, 0];
+        d.resize(64, 0);
+        let pos = d.len();
+        d.resize(pos + 144, 0);
+        d[pos..pos + 4].copy_from_slice(&[0x32, 0x54, 0xCD, 0xAB]);
+        d[pos + 16..pos + 21].copy_from_slice(b"1.2.3");
+        d[pos + 48..pos + 55].copy_from_slice(b"tbd-p4 ");
+        d[pos + 112..pos + 119].copy_from_slice(b"v5.4.1\0");
+        d.extend_from_slice(extra);
+        d
+    }
+
+    #[test]
+    fn every_artifact_kind_is_recognised() {
+        let root = unique_temp_dir("artifacts");
+        let w = |name: &str, bytes: &[u8]| {
+            let p = root.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        let p = w("kit.tbd", &[1, 2, 3]);
+        assert!(matches!(
+            inspect_firmware_path(&p),
+            Ok(LoadedArtifact::SampleRom { size_bytes: 3, .. })
+        ));
+        assert!(matches!(
+            inspect_firmware_path(&w("a.srom", b"")),
+            Ok(LoadedArtifact::SampleRom { .. })
+        ));
+        assert!(matches!(
+            inspect_firmware_path(&w("Kick.WAV", b"RIFF")),
+            Ok(LoadedArtifact::WavSample { .. })
+        ));
+        for ext in ["dylib", "so", "dll"] {
+            assert!(matches!(
+                inspect_firmware_path(&w(&format!("dsp.{ext}"), b"x")),
+                Ok(LoadedArtifact::DynamicDsp { .. })
+            ));
+        }
+
+        // UF2: family, block count, payload and the plugin named inside
+        let mut uf2 = uf2_block(0x2000, 0xE48B_FF59, 2, b"..GrooveBoxRack..");
+        uf2.extend(uf2_block(0x2000, 0xE48B_FF59, 2, &[0u8; 476]));
+        match inspect_firmware_path(&w("fw.uf2", &uf2)).unwrap() {
+            LoadedArtifact::Uf2Firmware {
+                family,
+                blocks,
+                payload_bytes,
+                base_addr,
+                detected_plugin,
+                ..
+            } => {
+                assert_eq!(family, "RP2350-ARM-S");
+                assert_eq!(blocks, 2);
+                assert_eq!(payload_bytes, 17 + 476);
+                assert_eq!(base_addr, 0x1000_0000);
+                assert_eq!(detected_plugin.as_deref(), Some("GrooveBoxRack"));
+            }
+            other => panic!("{other:?}"),
+        }
+        for (flags, fam, want) in [
+            (0x2000, 0xE48B_FF5A, "RP2350-RISCV"),
+            (0x2000, 0xE48B_FF5B, "RP2350-ARM-NS"),
+            (0x2000, 0xE48B_FF56, "RP2040"),
+            (0x2000, 0xE48B_FF57, "RP2350-ABS"),
+            (0x2000, 0x1234_5678, "0x12345678"),
+            (0, 0xE48B_FF59, "Generic-UF2"),
+        ] {
+            match inspect_firmware_path(&w("f.uf2", &uf2_block(flags, fam, 1, b"MIPlaits"))) {
+                Ok(LoadedArtifact::Uf2Firmware {
+                    family,
+                    detected_plugin,
+                    ..
+                }) => {
+                    assert_eq!(family, want);
+                    assert_eq!(detected_plugin.as_deref(), Some("MIPlaits"));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(inspect_firmware_path(&w("short.uf2", &[0u8; 100])).is_err());
+        let mut bad = uf2_block(0, 0, 1, b"");
+        bad[0] = 0;
+        let err = inspect_firmware_path(&w("bad.uf2", &bad)).unwrap_err();
+        assert!(err.contains("magic"), "{err}");
+
+        // ESP32 image with an app descriptor
+        match inspect_firmware_path(&w("app.bin", &esp32_image(b"TBD03"))).unwrap() {
+            LoadedArtifact::Esp32Firmware {
+                project_name,
+                version,
+                idf_version,
+                detected_plugin,
+                ..
+            } => {
+                assert_eq!(project_name, "tbd-p4");
+                assert_eq!(version, "1.2.3");
+                assert_eq!(idf_version, "v5.4.1");
+                assert_eq!(detected_plugin.as_deref(), Some("TBD03"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Without one: the file name and placeholders
+        match inspect_firmware_path(&w("plain.bin", &[0xE9; 64])).unwrap() {
+            LoadedArtifact::Esp32Firmware {
+                project_name,
+                version,
+                detected_plugin,
+                ..
+            } => {
+                assert_eq!(project_name, "plain");
+                assert_eq!(version, "unknown");
+                assert_eq!(detected_plugin, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(inspect_firmware_path(&w("tiny.bin", &[0xE9; 8])).is_err());
+
+        // JSON: a manifest when it names firmware parts, otherwise a preset
+        match inspect_firmware_path(&w(
+            "m.json",
+            br#"{"name":"N","plugin_id":"MIRings","track_machines":[[0,"db"]]}"#,
+        ))
+        .unwrap()
+        {
+            LoadedArtifact::JsonManifest { manifest, .. } => {
+                assert_eq!(manifest.plugin_id.as_deref(), Some("MIRings"));
+                assert_eq!(manifest.track_machines, Some(vec![(0, "db".to_string())]));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            inspect_firmware_path(&w("p.json", br#"{"tracks":[]}"#)),
+            Ok(LoadedArtifact::JsonPreset { .. })
+        ));
+        assert!(inspect_firmware_path(&w("broken.json", b"{nope")).is_err());
+        assert!(inspect_firmware_path(&w("latin1.json", &[b'{', 0xFF, b'}'])).is_err());
+        assert!(inspect_firmware_path(&w("bad_manifest.json", br#"{"plugin_id":5}"#)).is_err());
+
+        // No or unknown extension: sniffed from the first bytes
+        assert!(matches!(
+            inspect_firmware_path(&w("fw_noext", &uf2_block(0, 0, 1, b""))),
+            Ok(LoadedArtifact::Uf2Firmware { .. })
+        ));
+        assert!(matches!(
+            inspect_firmware_path(&w("app.img", &esp32_image(b""))),
+            Ok(LoadedArtifact::Esp32Firmware { .. })
+        ));
+        assert!(matches!(
+            inspect_firmware_path(&w("preset.txt", br#"{"a":1}"#)),
+            Ok(LoadedArtifact::JsonPreset { .. })
+        ));
+        let err = inspect_firmware_path(&w("notes.txt", b"hello")).unwrap_err();
+        assert!(err.contains("Unsupported"), "{err}");
+        assert!(inspect_firmware_path(&w("empty.xyz", b"")).is_err());
+
+        assert!(inspect_firmware_path(&root.join("missing.tbd")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sd_card_folders_are_found_directly_or_one_level_down() {
+        let root = unique_temp_dir("sdcard_dirs");
+        let direct = root.join("direct");
+        std::fs::create_dir_all(direct.join("factory")).unwrap();
+        std::fs::write(direct.join("factory/synthdefinitions.json"), b"{}").unwrap();
+        let outer = root.join("outer");
+        std::fs::create_dir_all(outer.join("sdcard_image/factory")).unwrap();
+        std::fs::write(
+            outer.join("sdcard_image/factory/synthdefinitions.json"),
+            b"{}",
+        )
+        .unwrap();
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+
+        match inspect_firmware_path(&direct).unwrap() {
+            LoadedArtifact::SdCardDir { path } => assert_eq!(path, direct),
+            other => panic!("{other:?}"),
+        }
+        match inspect_firmware_path(&outer).unwrap() {
+            LoadedArtifact::SdCardDir { path } => assert_eq!(path, outer.join("sdcard_image")),
+            other => panic!("{other:?}"),
+        }
+        assert!(inspect_firmware_path(&empty).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capped_reads_refuse_files_over_the_limit() {
+        let root = unique_temp_dir("capped");
+        let p = root.join("f");
+        std::fs::write(&p, [7u8; 100]).unwrap();
+        assert_eq!(read_capped(&p, 100, "f").unwrap().len(), 100);
+        assert!(read_capped(&p, 99, "f").unwrap_err().contains("too large"));
+        assert!(read_capped(&root.join("none"), 10, "f").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
