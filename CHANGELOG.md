@@ -6,6 +6,17 @@ All notable changes to ZS-16 are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Screenshot options for the standalone app: `--demo` (a playing groove with
+  parameter locks), `--track`, `--size`, and more `--screen` pages. Images for
+  sharing are in `docs/social/`.
+
+### Fixed
+
+- The track mixer screen's header no longer runs "TRK MIX" into the play
+  mode; it now reads "TR MIX".
+
 ## [0.1.3] - 2026-12-22
 
 ### Changed
