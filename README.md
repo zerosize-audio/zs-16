@@ -53,6 +53,14 @@ Bug reports from any platform are welcome, especially from Windows and Linux hos
 
 ## Install
 
+### With the Zerosize Audio manager
+
+The easiest way is the [Zerosize Audio manager](https://github.com/zerosize-audio/manager), a small app for macOS, Windows and Linux that installs and updates ZS-16 and the other zerosize-audio synths. Download it from its [latest release](https://github.com/zerosize-audio/manager/releases/latest), unpack it and open it (its README explains the one-time macOS and Windows warnings for unsigned apps), then click **INSTALL** on ZS-16.
+
+The manager downloads the release for your system, checks it against `SHA256SUMS`, copies the plugins to your per-user plugin folders and the factory library to the user data folder listed below, and on macOS clears the quarantine flag for you. It needs no administrator rights unless you choose SETTINGS › INSTALL FOR › **ALL USERS**. When a new ZS-16 release comes out, it shows up under **UPDATES**.
+
+### By hand
+
 Download the archive for your system from the [releases page](https://github.com/zerosize-audio/zs-16/releases) and unpack it. Each archive holds:
 
 | File | What it is |
