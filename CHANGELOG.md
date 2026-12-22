@@ -6,6 +6,8 @@ All notable changes to ZS-16 are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-22
+
 ### Added
 
 - Screenshot options for the standalone app: `--demo` (a playing groove with
@@ -110,7 +112,8 @@ First public preview.
   that follows loops, seeks and count-ins. MIDI in, sequencer MIDI out with a
   note-off for every note, and state saved with the DAW project.
 
-[Unreleased]: https://github.com/zerosize-audio/zs-16/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/zerosize-audio/zs-16/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/zerosize-audio/zs-16/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/zerosize-audio/zs-16/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/zerosize-audio/zs-16/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/zerosize-audio/zs-16/compare/v0.1.0...v0.1.1
