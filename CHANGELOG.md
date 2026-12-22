@@ -6,6 +6,14 @@ All notable changes to ZS-16 are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-22
+
+### Changed
+
+- The plugin's vendor name is now "Zerosize Audio" in every format, so hosts
+  that group plugins by vendor list ZS-16 with the other Zerosize Audio
+  plugins. Plugin IDs are unchanged, so existing projects keep loading it.
+
 ## [0.1.2] - 2026-12-08
 
 ### Changed
@@ -91,7 +99,8 @@ First public preview.
   that follows loops, seeks and count-ins. MIDI in, sequencer MIDI out with a
   note-off for every note, and state saved with the DAW project.
 
-[Unreleased]: https://github.com/zerosize-audio/zs-16/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/zerosize-audio/zs-16/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/zerosize-audio/zs-16/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/zerosize-audio/zs-16/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/zerosize-audio/zs-16/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/zerosize-audio/zs-16/releases/tag/v0.1.0

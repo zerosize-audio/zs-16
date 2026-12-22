@@ -252,7 +252,7 @@ fn auv2_info_plist() -> String {
             <key>manufacturer</key>
             <string>Zrsz</string>
             <key>name</key>
-            <string>zerosize-audio: {BUNDLE_NAME}</string>
+            <string>Zerosize Audio: {BUNDLE_NAME}</string>
             <key>sandboxSafe</key>
             <true/>
             <key>subtype</key>

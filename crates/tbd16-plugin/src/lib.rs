@@ -169,7 +169,7 @@ impl Default for Tbd16Plugin {
 
 impl Plugin for Tbd16Plugin {
     const NAME: &'static str = "ZS-16";
-    const VENDOR: &'static str = "zerosize-audio";
+    const VENDOR: &'static str = "Zerosize Audio";
     const URL: &'static str = "https://github.com/zerosize-audio/zs-16";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
