@@ -89,7 +89,7 @@ All notable changes to ZS-16 are listed here. The format follows
 - CTAG plugin parameters inside groups now show up on the plugin control
   screen.
 
-## [0.1.0]
+## 0.1.0
 
 First public preview.
 
@@ -116,5 +116,4 @@ First public preview.
 [0.1.4]: https://github.com/zerosize-audio/zs-16/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/zerosize-audio/zs-16/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/zerosize-audio/zs-16/compare/v0.1.1...v0.1.2
-[0.1.1]: https://github.com/zerosize-audio/zs-16/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/zerosize-audio/zs-16/releases/tag/v0.1.0
+[0.1.1]: https://github.com/zerosize-audio/zs-16/releases/tag/v0.1.1
